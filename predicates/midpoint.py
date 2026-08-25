@@ -1,0 +1,79 @@
+from __future__ import annotations
+from matplotlib.axes import Axes
+from numpy.random import Generator
+from typing import TYPE_CHECKING, Any
+
+from newclid.dependencies.symbols import Point
+from newclid.numerical.draw_figure import draw_segment
+from newclid.predicates.derived_area_relations import (
+    MidpointEqualArea,
+    MidpointSplitArea,
+)
+from newclid.predicates.predicate import Predicate
+
+if TYPE_CHECKING:
+    from newclid.dependencies.dependency_graph import DependencyGraph
+    from newclid.statement import Statement
+
+
+class MidPoint(Predicate):
+    """midp M A B -
+    Represent that M is the midpoint of the segment AB.
+
+    Can be equivalent to coll M A B and cong A M B M."""
+
+    NAME = "midp"
+
+    @classmethod
+    def preparse(cls, args: tuple[str, ...]):
+        if len(set(args)) != 3:
+            return None
+        m, a, b = args
+        a, b = sorted((a, b), key=cls.custom_key)
+        return (m, a, b)
+
+    @classmethod
+    def parse(cls, args: tuple[str, ...], dep_graph: DependencyGraph):
+        preparse = cls.preparse(args)
+        return (
+            tuple(dep_graph.symbols_graph.names2points(preparse)) if preparse else None
+        )
+
+    @classmethod
+    def check_numerical(cls, statement: Statement) -> bool:
+        args: tuple[Point, ...] = statement.args
+        m, a, b = args
+        return m.num.close_enough((a.num + b.num) / 2)
+
+    @classmethod
+    def to_constructive(cls, point: str, args: tuple[str, ...]) -> str:
+        a, b, c = args
+        return f"midpoint {a} {b} {c}"
+
+    @classmethod
+    def pretty(cls, statement: Statement) -> str:
+        args: tuple[Point, ...] = statement.args
+        m, a, b = args
+        return f"{m.pretty_name} is the midpoint of {a.pretty_name}{b.pretty_name}"
+
+    @classmethod
+    def add(cls, dep) -> None:
+        m, a, b = dep.statement.args
+        for r in dep.statement.dep_graph.symbols_graph.nodes_of_type(Point):
+            if r.name in {m.name, a.name, b.name}:
+                continue
+            equal_area = dep.statement.with_new(MidpointEqualArea, (r, a, m, b))
+            dep.with_new(equal_area).add(skip_numerical_check=True)
+            split_area = dep.statement.with_new(MidpointSplitArea, (r, a, m, b))
+            dep.with_new(split_area).add(skip_numerical_check=True)
+
+    @classmethod
+    def draw(
+        cls,
+        ax: Axes,
+        args: tuple[Any, ...],
+        dep_graph: DependencyGraph,
+        rng: Generator,
+        draw_annotations: bool = True,
+    ):
+        draw_segment(ax, args[1], args[2])

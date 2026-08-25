@@ -1,0 +1,1 @@
+﻿a@1.992654_-4 b@1.95975_4 = segment a b; o = midpoint o a b; c@-1.992654_0.34842 = free c; d = on_tline d c o c; assume circle o a b c; assume perp o c c d; assume aconst a c d c 5pi/18 ? acompute b a c a

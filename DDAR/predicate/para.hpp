@@ -1,0 +1,45 @@
+#ifndef PARA_HPP
+#define PARA_HPP
+
+#include "predicate/statement.hpp"
+#include "ar/equation.hpp"
+
+class Para : public Statement
+{
+private:
+    Slope _left;
+    Slope _right;
+
+public:
+    Para(Slope left, Slope right);
+
+    std::string name() const override;
+
+    std::vector<Point> points() const override;
+
+    std::unique_ptr<Statement> replace(Point p, Point q) const override;
+
+    std::unique_ptr<Statement> normalize() const override;
+
+    bool check_nondegen() const override;
+
+    bool check_equations() const override;
+
+    std::vector<statement_arg> args() const override;
+
+    const Slope &left() const { return _left; }
+
+    const Slope &right() const { return _right; }
+
+    std::unique_ptr<Statement> clone() const override;
+
+    std::ostream &print(std::ostream &os) const override;
+
+    std::vector<std::unique_ptr<Equation>> as_equation_slope(bool exp) const override;
+
+    bool numerical_only() const { return false; }
+
+    bool trivial() const { return _left == _right; }
+};
+
+#endif // PARA_HPP
