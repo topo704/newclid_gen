@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -19,8 +20,6 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from newclid.data_generation.hybrid_pipeline import salvage_partial_final_dataset
-
 DEFAULT_PYTHON = Path(r"D:\Anaconda_envs\envs\llm\python.exe")
 DEFAULT_RULES = REPO_ROOT / "newclid" / "default_configs" / "unabridged_rules.txt"
 
@@ -31,11 +30,20 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 def _read_problem_selection(path: Path) -> list[dict[str, str]]:
     if path.suffix.lower() == ".txt":
-        return [
-            {"family": "normal", "problem": line.strip()}
-            for line in path.read_text(encoding="utf-8-sig").splitlines()
-            if line.strip()
-        ]
+        entries: list[dict[str, str]] = []
+        for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            # A final-DSL selection uses the requested ``dataset\\problem``
+            # format, for example ``GeoQA+\\380``.  Preserve the old plain
+            # problem-name format for the original GeoAux batch workflow.
+            parts = [part for part in line.replace("/", "\\").split("\\") if part]
+            if len(parts) >= 2:
+                entries.append({"family": parts[0], "problem": parts[-1]})
+            else:
+                entries.append({"family": "normal", "problem": line})
+        return entries
     payload = _read_json(path)
     entries = payload.get("problems", payload) if isinstance(payload, dict) else payload
     return entries if isinstance(entries, list) else []
@@ -63,7 +71,16 @@ def _numeric_problem_key(path: Path) -> tuple[int, str]:
 
 
 def _family_for_problem(problem_dir: Path, input_root: Path) -> str:
-    """Return the logical family for both nested and flat input layouts."""
+    """Return the logical dataset/family for nested and flat input layouts."""
+    try:
+        relative_parts = problem_dir.relative_to(input_root).parts
+    except ValueError:
+        relative_parts = ()
+    # final_dsl_0829 is laid out as <dataset>/<normal-or-addaux>/<problem>.
+    # Its output/report identifier must be <dataset>\\<problem>, rather than
+    # conflating the intermediate normal/addaux category with the dataset.
+    if len(relative_parts) >= 3:
+        return relative_parts[0]
     if problem_dir.parent == input_root:
         return "normal"
     return problem_dir.parent.name
@@ -78,6 +95,21 @@ def _has_visual_source(problem_dir: Path) -> bool:
 
 
 def _problem_dirs(input_root: Path) -> list[Path]:
+    # final_dsl_0829 layout: <dataset>/<normal-or-addaux>/<problem>/
+    # final_problem.dsl + projected_visual_segments_for_newclid.json.
+    # This must be checked first because it is nested one level deeper than
+    # the historic GeoAux and GeoQA aggregate layouts below.
+    final_dsl_dirs = [
+        path.parent
+        for path in input_root.rglob("final_problem.dsl")
+        if (path.parent / "projected_visual_segments_for_newclid.json").is_file()
+    ]
+    if final_dsl_dirs:
+        return sorted(
+            final_dsl_dirs,
+            key=lambda path: (_family_for_problem(path, input_root), _numeric_problem_key(path)),
+        )
+
     dirs: list[Path] = []
     for family in ("addaux", "normal"):
         family_root = input_root / family
@@ -164,6 +196,25 @@ def _manifest(run_dir: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _is_formal_complete_run(run_dir: Path, manifest: dict[str, Any]) -> tuple[bool, str | None]:
+    """Whether a run is eligible for the formal A/B dataset.
+
+    A normal manifest can be written even when a disposable B-set exploration
+    failed.  Those runs are useful diagnostics, but they are deliberately not
+    accepted into the strict batch dataset.  ``--no-allow-partial-ddar`` also
+    guarantees that any materialized DDAR state which did not reach a fixed
+    point terminates before a final dataset is written.
+    """
+
+    if manifest.get("status") != "complete":
+        return False, f"manifest_status={manifest.get('status')!r}"
+    if manifest.get("quality_status") != "complete":
+        return False, f"quality_status={manifest.get('quality_status')!r}"
+    if not (run_dir / "final_dataset.json").is_file():
+        return False, "final_dataset.json_missing"
+    return True, None
+
+
 def _run_phase(run_dir: Path) -> str:
     path = run_dir / "run_phase.json"
     if not path.is_file():
@@ -206,7 +257,8 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
     if args.resume_from_run_id:
         previous_dir = problem_dir / args.resume_from_run_id
         previous_manifest = _manifest(previous_dir)
-        if previous_manifest.get("status") == "complete":
+        reusable, rejection_reason = _is_formal_complete_run(previous_dir, previous_manifest)
+        if reusable:
             previous_result = previous_manifest.get("result") or {}
             return {
                 "family": family,
@@ -230,12 +282,15 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
     stdout_path = log_dir / "stdout.txt"
     stderr_path = log_dir / "stderr.txt"
     started = time.time()
-    salvage: dict[str, Any] | None = None
     visual_path = _filtered_visual(problem_dir, args.run_id)
     command = [
         str(args.python_executable),
         str(args.hybrid_script),
-        "--dsl", str(problem_dir / "problem_dsl_from_json.txt"),
+        "--dsl", str(
+            problem_dir / "final_problem.dsl"
+            if (problem_dir / "final_problem.dsl").is_file()
+            else problem_dir / "problem_dsl_from_json.txt"
+        ),
         "--visual-hints-json", str(visual_path),
         "--rules", str(args.rules),
         "--output-root", str(problem_dir),
@@ -249,12 +304,17 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
         "--max-children-per-node", str(args.max_children_per_node),
         "--closure-mode", args.closure_mode,
         "--closure-max-rounds", str(args.closure_max_rounds),
-        "--no-validate-compute-with-base",
+        "--ddar-recovery-max-rounds", str(args.ddar_recovery_max_rounds),
         "--render",
-        "--allow-partial-ddar",
+        "--no-allow-partial-ddar",
         "--python-executable", str(args.python_executable),
-        "--replay-timeout", str(args.replay_timeout),
     ]
+    if args.base_replay:
+        command.extend(("--validate-compute-with-base", "--replay-timeout", str(args.replay_timeout)))
+    else:
+        command.append("--no-validate-compute-with-base")
+    if args.skip_prove_probing:
+        command.append("--no-prove-probing")
     with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open(
         "w", encoding="utf-8"
     ) as stderr:
@@ -267,6 +327,7 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
         timed_out = False
+        timeout_phase: str | None = None
         generation_elapsed = 0.0
         render_elapsed = 0.0
         last_tick = time.monotonic()
@@ -275,24 +336,20 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
             now = time.monotonic()
             delta = now - last_tick
             last_tick = now
-            if _run_phase(run_dir) == "rendering":
+            phase = _run_phase(run_dir)
+            if phase == "rendering":
                 render_elapsed += delta
             else:
                 generation_elapsed += delta
-            if generation_elapsed >= args.process_timeout:
+            timeout_limit = (
+                args.render_timeout if phase == "rendering" else args.process_timeout
+            )
+            elapsed_for_phase = render_elapsed if phase == "rendering" else generation_elapsed
+            if elapsed_for_phase >= timeout_limit:
                 timed_out = True
+                timeout_phase = phase
                 _kill_tree(process)
                 process.wait()
-                try:
-                    salvage = salvage_partial_final_dataset(
-                        run_dir,
-                        reason="batch_watchdog_process_timeout",
-                    )
-                except Exception as exc:
-                    salvage = {
-                        "status": "failed",
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
                 break
         else:
             now = time.monotonic()
@@ -304,8 +361,15 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
 
     manifest = _manifest(run_dir)
     result = manifest.get("result") or {}
-    status = "timeout" if timed_out else (
-        "complete" if manifest.get("status") == "complete" else "failed"
+    formal_complete, rejection_reason = _is_formal_complete_run(run_dir, manifest)
+    status = (
+        "timeout"
+        if timed_out
+        else "complete"
+        if formal_complete
+        else "rejected_quality"
+        if manifest.get("status") == "complete"
+        else "failed"
     )
     return {
         "family": family,
@@ -320,26 +384,25 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
         "prove_sample_count": result.get("prove_sample_count"),
         "transition_count": result.get("transition_count"),
         "stop_reason": result.get("stop_reason"),
+        "timeout_phase": timeout_phase,
         "stdout": str(stdout_path),
         "stderr": str(stderr_path),
         "manifest_status": manifest.get("status"),
-        "error": manifest.get("error"),
-        "partial_salvage": salvage,
+        "quality_status": manifest.get("quality_status"),
+        "error": manifest.get("error") or rejection_reason,
     }
 
 
 def _read_samples(run_dir: Path) -> tuple[list[dict[str, Any]], str]:
-    for name, kind in (("final_dataset.json", "final"), ("partial_final_dataset.json", "partial")):
-        path = run_dir / name
-        if not path.is_file():
-            continue
-        try:
-            payload = _read_json(path)
-        except (OSError, json.JSONDecodeError):
-            continue
-        samples = [item for item in payload.get("samples", []) if isinstance(item, dict)]
-        return samples, kind
-    return [], "none"
+    path = run_dir / "final_dataset.json"
+    if not path.is_file():
+        return [], "none"
+    try:
+        payload = _read_json(path)
+    except (OSError, json.JSONDecodeError):
+        return [], "none"
+    samples = [item for item in payload.get("samples", []) if isinstance(item, dict)]
+    return samples, "final"
 
 
 def _chain(sample: dict[str, Any]) -> str:
@@ -352,11 +415,27 @@ def _chain(sample: dict[str, Any]) -> str:
     return ""
 
 
+def _natural_problem_key(problem: str) -> tuple[tuple[int, int | str], ...]:
+    """Natural ascending key for IDs such as 380, s_01606, and 270_4_1."""
+
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"(\d+)", problem)
+        if part
+    )
+
+
+def _result_sort_key(item: dict[str, Any]) -> tuple[str, tuple[tuple[int, int | str], ...]]:
+    return str(item["family"]), _natural_problem_key(str(item["problem"]))
+
+
 def _render_report(results: list[dict[str, Any]], input_root: Path, run_id: str) -> str:
     rows: list[dict[str, Any]] = []
     category_counts: Counter[str] = Counter()
     depth_counts: Counter[int] = Counter()
-    for result in sorted(results, key=lambda item: (_numeric_problem_key(Path(item["problem"])), item["family"])):
+    for result in sorted(results, key=_result_sort_key):
+        if result.get("status") != "complete":
+            continue
         samples, source = _read_samples(Path(result["output_dir"]))
         for index, sample in enumerate(samples, 1):
             a_goal = _display(sample.get("a_goal"))
@@ -397,12 +476,12 @@ def _render_report(results: list[dict[str, Any]], input_root: Path, run_id: str)
         lines.append(f"| {category} | {category_counts[category]} |")
     lines += ["", "| 思维链深度 | 数量 |", "| ---: | ---: |"]
     lines.extend(f"| {depth} | {count} |" for depth, count in sorted(depth_counts.items()))
-    lines += ["", "## 按题号排列的 A/B 候选", "", "说明：A 为目标候选，B 为其依赖候选；超时题优先读取 `partial_final_dataset.json`。", ""]
+    lines += ["", "## 按题号排列的 A/B 候选", "", "说明：仅汇总 `manifest.status=complete`、`quality_status=complete` 且存在 `final_dataset.json` 的正式数据。", ""]
     current: tuple[str, str] | None = None
     for row in rows:
         key = (row["family"], row["problem"])
         if key != current:
-            lines += [f"### {row['problem']}（{row['family']}）", "", "| 序号 | 状态 | 来源 | A 候选 | B 候选 | 深度 | 思维链 |", "| ---: | --- | --- | --- | --- | ---: | --- |"]
+            lines += [f"### {row['family']}\\{row['problem']}", "", "| 序号 | 状态 | 来源 | A 候选 | B 候选 | 深度 | 思维链 |", "| ---: | --- | --- | --- | --- | ---: | --- |"]
             current = key
         values = [str(row[field]).replace("|", "\\|").replace("\n", " ") for field in ("index", "status", "source", "a", "b", "depth", "chain")]
         lines.append("| " + " | ".join(values) + " |")
@@ -420,9 +499,32 @@ def main() -> None:
         default=None,
         help="Optional JSON list or one-problem-per-line TXT; entries run in file order.",
     )
+    parser.add_argument(
+        "--problems-start-line",
+        type=int,
+        default=None,
+        help="Optional one-based inclusive start line within --problems-file.",
+    )
+    parser.add_argument(
+        "--problems-end-line",
+        type=int,
+        default=None,
+        help="Optional one-based inclusive end line within --problems-file.",
+    )
     parser.add_argument("--doc", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--max-problems",
+        type=int,
+        default=None,
+        help="Run only the first N selected problems; intended for smoke tests.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Write progress files but suppress per-problem console progress.",
+    )
     parser.add_argument("--resume-from-run-id", default=None)
     parser.add_argument(
         "--skip-problems-file",
@@ -431,15 +533,41 @@ def main() -> None:
         help="JSON list of {family, problem} entries to skip without rerunning",
     )
     parser.add_argument("--process-timeout", type=int, default=3600)
+    parser.add_argument(
+        "--render-timeout",
+        type=int,
+        default=900,
+        help="Maximum total rendering time per problem; rendering is discarded on timeout.",
+    )
     parser.add_argument("--initial-timeout", type=int, default=900)
     parser.add_argument("--round-timeout", type=int, default=600)
+    parser.add_argument(
+        "--ddar-recovery-max-rounds",
+        type=int,
+        default=1,
+        help="Extra DDAR saturation attempts after a timed-out DDAR pass.",
+    )
     parser.add_argument("--replay-timeout", type=int, default=1800)
+    parser.add_argument(
+        "--base-replay",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Validate compute candidates with the base solver; disabled by default.",
+    )
     parser.add_argument("--metric-max-attempts", type=int, default=8)
     parser.add_argument("--max-depth", type=int, default=5)
     parser.add_argument("--max-nodes", type=int, default=256)
     parser.add_argument("--max-children-per-node", type=int, default=8)
     parser.add_argument("--closure-mode", default="multi_round")
     parser.add_argument("--closure-max-rounds", type=int, default=24)
+    parser.add_argument(
+        "--skip-prove-probing",
+        action="store_true",
+        help=(
+            "Skip the broad structural-candidate probe phase. Compute A/B "
+            "candidates are still generated; useful for bounded compute-only reruns."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=998244353)
     parser.add_argument("--python-executable", type=Path, default=DEFAULT_PYTHON)
     parser.add_argument("--hybrid-script", type=Path, default=SCRIPT_DIR / "run_hybrid_generation.py")
@@ -459,6 +587,12 @@ def main() -> None:
     problems = _problem_dirs(args.input_root)
     if args.problems_file is not None:
         entries = _read_problem_selection(args.problems_file)
+        if args.problems_start_line is not None or args.problems_end_line is not None:
+            start_line = max(1, int(args.problems_start_line or 1))
+            end_line = int(args.problems_end_line or len(entries))
+            if end_line < start_line:
+                parser.error("--problems-end-line must be >= --problems-start-line")
+            entries = entries[start_line - 1 : end_line]
         by_key = {
             (_family_for_problem(path, args.input_root), path.name): path
             for path in problems
@@ -474,9 +608,11 @@ def main() -> None:
                 scheduled.append(path)
                 seen.add(key)
         problems = scheduled
+    if args.max_problems is not None:
+        problems = problems[: max(0, args.max_problems)]
     batch_dir = args.input_root / f"_batch_{args.run_id}"
     batch_dir.mkdir(parents=True, exist_ok=True)
-    _write_json(batch_dir / "selection.json", [{"family": p.parent.name, "problem": p.name} for p in problems])
+    _write_json(batch_dir / "selection.json", [{"family": _family_for_problem(p, args.input_root), "problem": p.name} for p in problems])
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
         futures = {executor.submit(_run_one, path, args): path for path in problems}
@@ -487,9 +623,10 @@ def main() -> None:
             except Exception as exc:
                 result = {"family": _family_for_problem(path, args.input_root), "problem": path.name, "status": "failed", "elapsed_seconds": 0, "output_dir": str(path / args.run_id), "error": f"{type(exc).__name__}: {exc}"}
             results.append(result)
-            _write_json(batch_dir / "progress.json", {"completed": completed, "total": len(problems), "results": sorted(results, key=lambda item: (_numeric_problem_key(Path(item["problem"])), item["family"]))})
-            print(json.dumps({"completed": completed, "total": len(problems), "family": result["family"], "problem": result["problem"], "status": result["status"], "elapsed_seconds": result.get("elapsed_seconds")}, ensure_ascii=False), flush=True)
-    results.sort(key=lambda item: (_numeric_problem_key(Path(item["problem"])), item["family"]))
+            _write_json(batch_dir / "progress.json", {"completed": completed, "total": len(problems), "results": sorted(results, key=_result_sort_key)})
+            if not args.quiet:
+                print(json.dumps({"completed": completed, "total": len(problems), "family": result["family"], "problem": result["problem"], "status": result["status"], "elapsed_seconds": result.get("elapsed_seconds")}, ensure_ascii=False), flush=True)
+    results.sort(key=_result_sort_key)
     _write_json(batch_dir / "batch_result.json", results)
     args.doc.parent.mkdir(parents=True, exist_ok=True)
     args.doc.write_text(_render_report(results, args.input_root, args.run_id), encoding="utf-8")

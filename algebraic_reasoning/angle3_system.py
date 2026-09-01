@@ -98,7 +98,8 @@ class ThreePointAngleSystem:
             return False
 
     def _constant_priority(self, statement: "Statement") -> int:
-        """Prefer direct/topological angle facts over trig inversions."""
+        """Prefer direct/topological angle facts over ambiguous trig inversions."""
+
         dependency = statement.dep_graph.hyper_graph.get(statement)
         reason = getattr(dependency, "reason", "") if dependency is not None else ""
         if reason == "Premise":
@@ -115,8 +116,6 @@ class ThreePointAngleSystem:
                 return 85
             if bridge_name == "angle3_value_to_angle3_const":
                 return 80
-            if bridge_name == "aconst_to_angle3_const":
-                return 70
             if bridge_name == "trigconst_to_angle3_const":
                 return 40
         return 60
@@ -143,12 +142,7 @@ class ThreePointAngleSystem:
             except Exception:
                 same_value = False
             if not same_value:
-                conflicts.append(
-                    (
-                        record,
-                        self._constant_record_priorities.get(record.canonical_key, 60),
-                    )
-                )
+                conflicts.append((record, self._constant_record_priorities.get(record.canonical_key, 60)))
         return conflicts
 
     def _symbol_has_committed_rational_value(self, symbol: Any) -> bool:
@@ -420,7 +414,9 @@ class ThreePointAngleSystem:
         conflicts = self._conflicting_constant_records(symbol, value_expr)
         if conflicts:
             strongest = max(existing_priority for _, existing_priority in conflicts)
-            if priority <= strongest:
+            if priority < strongest:
+                return False
+            if priority == strongest:
                 return False
             for existing, _ in conflicts:
                 self._remove_constant_record(existing)
@@ -826,24 +822,14 @@ class ThreePointAngleSystem:
                 seen.add(tokens)
                 facts.append((tokens, result.dependencies))
 
-        for i, (a0, b0, c0) in enumerate(keys):
-            for d0, e0, f0 in keys[i + 1 :]:
-                eq_stmt = Statement.from_tokens(
-                    ("angle3_eq", a0, b0, c0, d0, e0, f0),
-                    dep_graph,
-                )
-                if eq_stmt is not None and self.check_eq(eq_stmt):
-                    tokens = ("angle3_eq", a0, b0, c0, d0, e0, f0)
-                    if tokens not in seen:
-                        seen.add(tokens)
-                        facts.append((tokens, self.why_eq(eq_stmt)))
-                supp_stmt = Statement.from_tokens(
-                    ("angle3_supp", a0, b0, c0, d0, e0, f0),
-                    dep_graph,
-                )
-                if supp_stmt is not None and self.check_supp(supp_stmt):
-                    tokens = ("angle3_supp", a0, b0, c0, d0, e0, f0)
-                    if tokens not in seen:
-                        seen.add(tokens)
-                        facts.append((tokens, self.why_supp(supp_stmt)))
+        # Do not feed pairwise algebraic consequences back as ``angle3_eq``
+        # or ``angle3_supp`` statements.  Those predicates are consumed by
+        # the data generator as elementary geometric moves.  A solver can,
+        # for example, establish ``∠BOC + ∠CAO = π`` after combining circle,
+        # triangle and ray facts, but that is not a one-step supplementary
+        # (linear-pair) theorem.  Reifying it as ``angle3_supp`` loses the
+        # supporting derivation and lets the teaching planner emit an invalid
+        # shortcut.  Exact angle values above remain safe feedback; compound
+        # affine equations stay in the algebraic system and retain their
+        # provenance there instead of being promoted to geometry predicates.
         return facts

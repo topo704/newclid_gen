@@ -52,6 +52,14 @@ NONDEGENERATE_TRIANGLE_TAGS = {
 }
 
 SKELETON_AREA_RATIO_TOL = 1e-3
+# These tolerances are applied to the visual coordinates after normalization.
+# The distance and gap are ratios, so the checks remain stable under the affine
+# normalization used when point_coords are injected into the DSL.
+SKELETON_LINE_SPLIT_TOL = 2e-2
+# A 3% relative perpendicular deviation still counts as a visual line split
+# when the projection is interior and the additive length gap is also small.
+SKELETON_LINE_SPLIT_DISTANCE_TOL = 3e-2
+SKELETON_LINE_SPLIT_GAP_TOL = 2e-2
 
 INTERSECTION_TAGS = {
     "intersection_ll",
@@ -220,6 +228,7 @@ class PrecompileReport:
     single_vertex_angle_expansions: tuple[str, ...]
     single_vertex_angle_unresolved: tuple[str, ...]
     reordered: bool
+    skeleton_cycle_diagnostics: tuple[str, ...] = ()
 
 
 def _lower_full_shape_clause(clause: Clause) -> tuple[list[Clause], str | None]:
@@ -823,10 +832,280 @@ def _all_lines_equivalent(
     return len(roots) == 1
 
 
+def _angle_key(a: str, b: str, c: str) -> tuple[str, str, str]:
+    """Canonical key for an unoriented three-point angle."""
+
+    left, right = sorted((_strip_point(a), _strip_point(c)))
+    return left, _strip_point(b), right
+
+
+def _angle_equivalence_parent(
+    assumptions: Iterable[tuple[str, ...]],
+) -> tuple[
+    dict[tuple[str, str, str], tuple[str, str, str]],
+    dict[tuple[str, str, str], set[str]],
+]:
+    """Collect symbolic angle equalities and explicit angle constants.
+
+    This intentionally consumes only symbolic assumptions.  Visual coordinates
+    are used later as a non-degeneracy/convexity guard, never as proof that two
+    angles are equal.
+    """
+
+    parent: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    constants: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+
+    def find(angle: tuple[str, str, str]) -> tuple[str, str, str]:
+        root = parent.setdefault(angle, angle)
+        if root != angle:
+            root = find(root)
+            parent[angle] = root
+        return root
+
+    def union(left: tuple[str, str, str], right: tuple[str, str, str]) -> None:
+        root_left = find(left)
+        root_right = find(right)
+        if root_left != root_right:
+            parent[root_right] = root_left
+
+    for assumption in assumptions:
+        if not assumption:
+            continue
+        if assumption[0] == "angle3_eq" and len(assumption) >= 7:
+            union(
+                _angle_key(*assumption[1:4]),
+                _angle_key(*assumption[4:7]),
+            )
+        elif assumption[0] == "angle3_const" and len(assumption) >= 5:
+            constants[_angle_key(*assumption[1:4])].add(str(assumption[4]))
+
+    return parent, constants
+
+
+def _all_cycle_angles_equivalent(
+    cycle: tuple[str, ...],
+    angle_parent: Mapping[
+        tuple[str, str, str], tuple[str, str, str]
+    ],
+    angle_constants: Mapping[tuple[str, str, str], set[str]],
+) -> bool:
+    n = len(cycle)
+    if n < 3:
+        return False
+    angles = tuple(
+        _angle_key(cycle[(i - 1) % n], cycle[i], cycle[(i + 1) % n])
+        for i in range(n)
+    )
+
+    def find(angle: tuple[str, str, str]) -> tuple[str, str, str]:
+        root = angle_parent.get(angle, angle)
+        seen: set[tuple[str, str, str]] = set()
+        while root in angle_parent and root != angle_parent[root] and root not in seen:
+            seen.add(root)
+            root = angle_parent[root]
+        return root
+
+    # For triangles, equal sides plus non-degeneracy already implies a
+    # regular/equilateral triangle.  For n >= 4, require explicit equal-angle
+    # evidence (or one common explicit angle constant for every vertex).
+    if n == 3:
+        return True
+    if len({find(angle) for angle in angles}) == 1:
+        return True
+    values = [angle_constants.get(angle, set()) for angle in angles]
+    return all(len(value) == 1 for value in values) and len(
+        {next(iter(value)) for value in values}
+    ) == 1
+
+
+def _canonical_cycle(cycle: Iterable[str]) -> tuple[str, ...]:
+    values = tuple(_strip_point(name) for name in cycle)
+    if not values:
+        return tuple()
+    variants: list[tuple[str, ...]] = []
+    for base in (values, tuple(reversed(values))):
+        for offset in range(len(base)):
+            variants.append(base[offset:] + base[:offset])
+    return min(variants)
+
+
+def _visible_polygon_cycles(
+    visible_segments: Iterable[tuple[str, str]] | None,
+    *,
+    max_vertices: int = 12,
+    max_candidates: int = 256,
+) -> list[tuple[str, ...]]:
+    """Enumerate bounded simple cycles from the visible-segment graph."""
+
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    for segment in visible_segments or ():
+        if len(segment) < 2:
+            continue
+        _add_edge(adjacency, segment[0], segment[1])
+
+    cycles: set[tuple[str, ...]] = set()
+    for start in sorted(adjacency):
+        stack: list[tuple[str, ...]] = [(start,)]
+        while stack and len(cycles) < max_candidates:
+            path = stack.pop()
+            current = path[-1]
+            for nxt in sorted(adjacency[current], reverse=True):
+                if nxt == start and len(path) >= 3:
+                    cycles.add(_canonical_cycle(path))
+                    continue
+                if nxt in path or len(path) >= max_vertices or nxt < start:
+                    continue
+                stack.append(path + (nxt,))
+
+    return sorted(cycles, key=lambda cycle: (len(cycle), cycle))
+
+
+def _orient2d(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _on_segment_coords(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    p: tuple[float, float],
+    tolerance: float,
+) -> bool:
+    return (
+        min(a[0], b[0]) - tolerance <= p[0] <= max(a[0], b[0]) + tolerance
+        and min(a[1], b[1]) - tolerance <= p[1] <= max(a[1], b[1]) + tolerance
+    )
+
+
+def _segments_intersect_coords(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+    d: tuple[float, float],
+    tolerance: float,
+) -> bool:
+    ab_c = _orient2d(a, b, c)
+    ab_d = _orient2d(a, b, d)
+    cd_a = _orient2d(c, d, a)
+    cd_b = _orient2d(c, d, b)
+    if (ab_c > tolerance and ab_d < -tolerance or ab_c < -tolerance and ab_d > tolerance) and (
+        cd_a > tolerance and cd_b < -tolerance or cd_a < -tolerance and cd_b > tolerance
+    ):
+        return True
+    return (
+        abs(ab_c) <= tolerance and _on_segment_coords(a, b, c, tolerance)
+        or abs(ab_d) <= tolerance and _on_segment_coords(a, b, d, tolerance)
+        or abs(cd_a) <= tolerance and _on_segment_coords(c, d, a, tolerance)
+        or abs(cd_b) <= tolerance and _on_segment_coords(c, d, b, tolerance)
+    )
+
+
+def _polygon_geometry_guard(
+    cycle: tuple[str, ...],
+    coords: Mapping[str, tuple[float, float]],
+) -> bool:
+    """Use coordinates only to reject degenerate/non-convex candidate cycles."""
+
+    if any(name not in coords for name in cycle):
+        return False
+    points = tuple(coords[name] for name in cycle)
+    scale = max(
+        1.0,
+        max(
+            (x1 - x0) ** 2 + (y1 - y0) ** 2
+            for x0, y0 in points
+            for x1, y1 in points
+        ),
+    )
+    tolerance = 1e-8 * scale
+    turns = [
+        _orient2d(points[(i - 1) % len(points)], points[i], points[(i + 1) % len(points)])
+        for i in range(len(points))
+    ]
+    if any(abs(turn) <= tolerance for turn in turns):
+        return False
+    sign = 1 if turns[0] > 0 else -1
+    if any(sign * turn <= tolerance for turn in turns):
+        return False
+
+    n = len(points)
+    for i in range(n):
+        a, b = points[i], points[(i + 1) % n]
+        for j in range(i + 1, n):
+            if j == i or (j + 1) % n == i or (i + 1) % n == j:
+                continue
+            if _segments_intersect_coords(
+                a,
+                b,
+                points[j],
+                points[(j + 1) % n],
+                tolerance,
+            ):
+                return False
+    return True
+
+
+def _infer_visible_regular_polygons(
+    assumptions: list[tuple[str, ...]],
+    visible_segments: Iterable[tuple[str, str]] | None,
+    coords: Mapping[str, tuple[float, float]],
+) -> tuple[list[tuple[str, ...]], list[str]]:
+    """Infer regular_polygon only from visible, symbolically justified cycles."""
+
+    lowered = list(assumptions)
+    reports: list[str] = []
+    seen = set(lowered)
+    line_parent = _line_equivalence_parent(lowered)
+    angle_parent, angle_constants = _angle_equivalence_parent(lowered)
+    visible_edges = {
+        _canonical_line(segment[0], segment[1])
+        for segment in visible_segments or ()
+        if len(segment) >= 2
+    }
+    existing_cycles = {
+        _canonical_cycle(assumption[2:])
+        for assumption in lowered
+        if assumption and assumption[0] == "shape" and assumption[1:] and assumption[1] == "regular_polygon"
+    }
+
+    for cycle in _visible_polygon_cycles(visible_segments):
+        if len(cycle) < 3 or _canonical_cycle(cycle) in existing_cycles:
+            continue
+        edges = tuple(
+            _canonical_line(cycle[i], cycle[(i + 1) % len(cycle)])
+            for i in range(len(cycle))
+        )
+        if not all(edge in visible_edges for edge in edges):
+            continue
+        if not _all_lines_equivalent(edges, line_parent):
+            continue
+        if not _all_cycle_angles_equivalent(cycle, angle_parent, angle_constants):
+            continue
+        if not _polygon_geometry_guard(cycle, coords):
+            continue
+
+        statement = ("shape", "regular_polygon", *cycle)
+        if statement in seen:
+            continue
+        lowered.append(statement)
+        seen.add(statement)
+        existing_cycles.add(_canonical_cycle(cycle))
+        reports.append(
+            f"visible_cycle {' '.join(cycle)} + all_edges_equal + "
+            f"all_interior_angles_equal -> {' '.join(statement)}"
+        )
+
+    return lowered, reports
+
+
 def _lower_polygon_regularizations(
     assumptions: list[tuple[str, ...]],
 ) -> tuple[list[tuple[str, ...]], list[str]]:
     parent = _line_equivalence_parent(assumptions)
+    angle_parent, angle_constants = _angle_equivalence_parent(assumptions)
     lowered: list[tuple[str, ...]] = []
     reports: list[str] = []
 
@@ -842,7 +1121,11 @@ def _lower_polygon_regularizations(
                 _canonical_line(points[i], points[(i + 1) % len(points)])
                 for i in range(len(points))
             )
-            if len(points) == 5 and _all_lines_equivalent(edges, parent):
+            if (
+                len(points) == 5
+                and _all_lines_equivalent(edges, parent)
+                and _all_cycle_angles_equivalent(points, angle_parent, angle_constants)
+            ):
                 lowered_stmt = ("shape", "regular_polygon", *points)
                 lowered.append(lowered_stmt)
                 reports.append(
@@ -1096,17 +1379,118 @@ def _triangle_area_ratio(
     return area2 / scale2
 
 
+def _line_split_metrics(
+    coords: Mapping[str, tuple[float, float]],
+    middle: str,
+    left: str,
+    right: str,
+) -> dict[str, float] | None:
+    """Return visual evidence that ``middle`` splits the segment left--right.
+
+    The three quantities are dimensionless and therefore do not depend on the
+    absolute scale of point_coords:
+
+    * t: projection parameter of the middle point on the carrier line;
+    * distance_ratio: perpendicular distance divided by the base length;
+    * gap_ratio: (|left-middle| + |middle-right| - |left-right|) / |left-right|.
+    """
+    if any(name not in coords for name in (middle, left, right)):
+        return None
+    mx, my = coords[middle]
+    lx, ly = coords[left]
+    rx, ry = coords[right]
+    vx = rx - lx
+    vy = ry - ly
+    wx = mx - lx
+    wy = my - ly
+    base_len2 = vx * vx + vy * vy
+    if base_len2 <= 1e-12:
+        return None
+    base_len = math.sqrt(base_len2)
+    t = (wx * vx + wy * vy) / base_len2
+    cross = vx * wy - vy * wx
+    distance_ratio = abs(cross) / base_len2
+    left_len = math.hypot(wx, wy)
+    right_len = math.hypot(mx - rx, my - ry)
+    gap_ratio = (left_len + right_len - base_len) / base_len
+    return {
+        "t": t,
+        "distance_ratio": distance_ratio,
+        "gap_ratio": gap_ratio,
+        "interior_ratio": min(left_len, right_len) / base_len,
+    }
+
+
+def _classify_visible_triangle_cycle(
+    coords: Mapping[str, tuple[float, float]],
+    triple: tuple[str, str, str],
+    area_ratio: float | None,
+    area_ratio_tol: float,
+) -> tuple[str, dict[str, Any]]:
+    """Classify a visible 3-cycle before adding an automatic ncoll.
+
+    A cycle with one point lying on the segment joining the other two is a
+    line split, not a nondegenerate triangle.  Only cycles that pass the
+    visual line-split check are suppressed; a visibly robust triangle retains
+    the old area-ratio gate.  Anything incomplete or borderline is left
+    ambiguous and receives no guessed ncoll.
+    """
+    split_candidates: list[tuple[str, str, str, dict[str, float]]] = []
+    for middle, left, right in (
+        (triple[0], triple[1], triple[2]),
+        (triple[1], triple[0], triple[2]),
+        (triple[2], triple[0], triple[1]),
+    ):
+        metrics = _line_split_metrics(coords, middle, left, right)
+        if metrics is None:
+            continue
+        if not (
+            -SKELETON_LINE_SPLIT_TOL
+            <= metrics["t"]
+            <= 1.0 + SKELETON_LINE_SPLIT_TOL
+            and metrics["interior_ratio"] >= SKELETON_LINE_SPLIT_TOL
+            and metrics["distance_ratio"]
+            <= SKELETON_LINE_SPLIT_DISTANCE_TOL
+            and metrics["gap_ratio"] <= SKELETON_LINE_SPLIT_GAP_TOL
+        ):
+            continue
+        split_candidates.append((middle, left, right, metrics))
+
+    if split_candidates:
+        middle, left, right, metrics = min(
+            split_candidates,
+            key=lambda item: (item[3]["distance_ratio"], item[3]["gap_ratio"]),
+        )
+        return "line_split", {
+            "middle": middle,
+            "endpoints": f"{left}-{right}",
+            **metrics,
+            "area_ratio": area_ratio,
+        }
+
+    if area_ratio is None:
+        return "missing_visual_coords", {"area_ratio": None}
+    if area_ratio >= area_ratio_tol:
+        return "robust_triangle", {"area_ratio": area_ratio}
+    return "ambiguous", {"area_ratio": area_ratio}
+
+
 def _lower_shape_skeletons(
     constructions: Iterable[Clause],
     assumptions: list[tuple[str, ...]],
     visible_segments: Iterable[tuple[str, str]] | None,
     visual_point_coords: Mapping[str, Any] | None,
     area_ratio_tol: float,
-) -> tuple[list[tuple[str, ...]], list[str]]:
+) -> tuple[list[tuple[str, ...]], list[str], list[str]]:
     lowered_assumptions = list(assumptions)
     reports: list[str] = []
+    diagnostics: list[str] = [
+        "cycle_geometry_source=visual_point_coords",
+        "symbolic_geometry_source=dsl_free_coordinates",
+    ]
     if not _auto_ncoll_enabled():
-        return lowered_assumptions, reports
+        diagnostics.append("auto_ncoll=disabled")
+        return lowered_assumptions, reports, diagnostics
 
     seen_ncoll = {
         _ncoll_key(assumption)
@@ -1126,22 +1510,53 @@ def _lower_shape_skeletons(
                 if added:
                     reports.append(f"explicit {tag} {' '.join(args[:3])} -> {' '.join(added)}")
 
-    coords = _normalize_visual_point_coords(visual_point_coords)
-    coords.update(_collect_dsl_point_coords(constructions))
+    # Keep the two coordinate spaces separate.  The top-level JSON point_coords
+    # is the visual snapshot used to decide whether a visible cycle is a line
+    # split.  DSL free coordinates remain available to symbolic preprocessing,
+    # but must not overwrite the visual evidence used by this heuristic.
+    visual_coords = _normalize_visual_point_coords(visual_point_coords)
     for a, b, c in _visible_triangle_cycles(visible_segments):
         triple = (_strip_point(a), _strip_point(b), _strip_point(c))
         if _known_collinear(triple, collinear):
+            diagnostics.append(
+                f"visible_cycle {' '.join(triple)} classification=known_collinear -> skip_ncoll"
+            )
             continue
-        area_ratio = _triangle_area_ratio(coords, *triple)
-        if area_ratio is None or area_ratio < area_ratio_tol:
+        area_ratio = _triangle_area_ratio(visual_coords, *triple)
+        classification, evidence = _classify_visible_triangle_cycle(
+            visual_coords,
+            triple,
+            area_ratio,
+            area_ratio_tol,
+        )
+        if classification != "robust_triangle":
+            evidence_text = " ".join(
+                f"{key}={value:.6g}" if isinstance(value, float) else f"{key}={value}"
+                for key, value in evidence.items()
+                if value is not None
+            )
+            diagnostics.append(
+                f"visible_cycle {' '.join(triple)} classification={classification} "
+                f"{evidence_text} -> skip_ncoll"
+            )
             continue
         added = _append_unique_ncoll(lowered_assumptions, seen_ncoll, *triple)
+        evidence_text = " ".join(
+            f"{key}={value:.6g}" if isinstance(value, float) else f"{key}={value}"
+            for key, value in evidence.items()
+            if value is not None
+        )
+        diagnostics.append(
+            f"visible_cycle {' '.join(triple)} classification=robust_triangle "
+            f"{evidence_text} -> {' '.join(added) if added else 'already_present'}"
+        )
         if added:
             reports.append(
-                f"visible_cycle {' '.join(triple)} area_ratio={area_ratio:.6g} -> {' '.join(added)}"
+                f"visible_cycle {' '.join(triple)} classification=robust_triangle "
+                f"area_ratio={area_ratio:.6g} -> {' '.join(added)}"
             )
 
-    return lowered_assumptions, reports
+    return lowered_assumptions, reports, diagnostics
 
 
 def _build_angle_adjacency(
@@ -1258,7 +1673,26 @@ def precompile_problem(
     constructions, full_shape_lowerings = _lower_full_shape_clauses(
         list(problem.constructions)
     )
-    coords = _normalize_visual_point_coords(visual_point_coords)
+    declared_point_names = {
+        _strip_point(token)
+        for clause in constructions
+        for token in clause.points
+    }
+    filtered_visible_segments = [
+        (a, b)
+        for segment in visible_segments or ()
+        if len(segment) >= 2
+        for a, b in [(_strip_point(segment[0]), _strip_point(segment[1]))]
+        if a in declared_point_names and b in declared_point_names
+    ]
+    filtered_visual_point_coords = {
+        name: value
+        for raw_name, value in (visual_point_coords or {}).items()
+        for name in [_strip_point(str(raw_name))]
+        if name in declared_point_names
+    }
+
+    coords = _normalize_visual_point_coords(filtered_visual_point_coords)
     coords.update(_collect_dsl_point_coords(constructions))
 
     assumptions = _canonicalize_shape_statements(problem.assumptions, coords)
@@ -1285,21 +1719,32 @@ def precompile_problem(
     kept_assumptions, shape_metric_lowerings = _lower_polygon_regularizations(
         kept_assumptions
     )
+    kept_assumptions, visible_regular_polygon_lowerings = (
+        _infer_visible_regular_polygons(
+            kept_assumptions,
+            filtered_visible_segments,
+            coords,
+        )
+    )
     kept_assumptions, regular_polygon_bisector_lowerings = (
         _lower_regular_polygon_circumcenter_bisectors(kept_assumptions)
     )
     kept_assumptions, metric_lowerings, metric_unresolved = (
         _lower_metric_constant_assumptions(kept_assumptions)
     )
-    kept_assumptions, skeleton_lowerings = _lower_shape_skeletons(
+    kept_assumptions, skeleton_lowerings, skeleton_cycle_diagnostics = _lower_shape_skeletons(
         constructions,
         kept_assumptions,
-        visible_segments,
-        visual_point_coords,
+        filtered_visible_segments,
+        filtered_visual_point_coords,
         skeleton_area_ratio_tol,
     )
 
-    adjacency = _build_angle_adjacency(constructions, kept_assumptions, visible_segments)
+    adjacency = _build_angle_adjacency(
+        constructions,
+        kept_assumptions,
+        filtered_visible_segments,
+    )
     kept_assumptions, angle_assumption_expansions, angle_assumption_unresolved = (
         _expand_single_vertex_angle_statements(kept_assumptions, adjacency)
     )
@@ -1323,6 +1768,7 @@ def precompile_problem(
         metric_predicate_lowerings=tuple(
             incidence_metric_lowerings
             + shape_metric_lowerings
+            + visible_regular_polygon_lowerings
             + regular_polygon_bisector_lowerings
             + metric_lowerings
         ),
@@ -1334,4 +1780,5 @@ def precompile_problem(
             angle_assumption_unresolved + angle_goal_unresolved
         ),
         reordered=reordered,
+        skeleton_cycle_diagnostics=tuple(skeleton_cycle_diagnostics),
     )

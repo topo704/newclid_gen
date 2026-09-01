@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+import os
 from fractions import Fraction
 from itertools import product
+from pathlib import Path
 from typing import Optional
 
 from numpy import pi
@@ -12,6 +15,7 @@ from newclid.dependencies.symbols import Point
 from newclid.numerical import close_enough
 from newclid.numerical.ordinary_angles import ordinary_angle
 from newclid.predicates.predicate import Predicate
+from newclid.symbolic_fallback import fallback_correctness_policy_enabled
 from newclid.tools import fraction_to_ordinary_angle, get_quotient
 from newclid.predicates.trig_constants import (
     angle_from_cos_expr,
@@ -73,15 +77,115 @@ def _add_metric_verified_perp_from_angle3_const(dep: Dependency, a, b, c) -> Non
     tokens = ("perp", a.name, b.name, b.name, c.name)
     stmt = Statement.from_tokens(tokens, dep_graph)
     if stmt is None:
+        _trace_bridge_event("angle_bridge_parse_failed", dep_graph, tokens, "angle3_const_to_perp_metric_verified")
         return
     try:
-        if not stmt.check_numerical():
-            return
-    except Exception:
+        numerical_ok = stmt.check_numerical()
+    except Exception as exc:
+        _trace_bridge_event(
+            "angle_bridge_add_failed",
+            dep_graph,
+            tokens,
+            "angle3_const_to_perp_metric_verified",
+            statement=stmt.to_str(),
+            error=str(exc),
+        )
+        return
+    if not numerical_ok:
+        _trace_bridge_event(
+            "angle_bridge_add_failed",
+            dep_graph,
+            tokens,
+            "angle3_const_to_perp_metric_verified",
+            statement=stmt.to_str(),
+            numerical_ok=False,
+            reason="perp_numerical_check_failed",
+            **_bridge_numeric_payload(stmt),
+        )
         return
     _add_bridge(dep, tokens, "angle3_const_to_perp")
-    inserted = dep_graph.hyper_graph.get(stmt, stmt)
-    dep_graph.mark_metric_verified_perp(inserted.statement if hasattr(inserted, "statement") else stmt)
+    inserted_dep = dep_graph.hyper_graph.get(stmt)
+    marked = dep_graph.mark_metric_verified_perp(inserted_dep.statement if inserted_dep else stmt)
+    _trace_bridge_event(
+        "angle_bridge_metric_verified_perp_marked",
+        dep_graph,
+        tokens,
+        "angle3_const_to_perp_metric_verified",
+        statement=stmt.to_str(),
+        marked=marked,
+        **_bridge_numeric_payload(stmt),
+    )
+
+
+def _point_payload(point: Point) -> dict[str, object]:
+    num = getattr(point, "num", None)
+    return {
+        "name": point.name,
+        "num": {
+            "x": getattr(num, "x", None),
+            "y": getattr(num, "y", None),
+        },
+    }
+
+
+def _bridge_numeric_payload(stmt) -> dict[str, object]:
+    payload: dict[str, object] = {}
+    name = stmt.predicate.NAME
+    args = stmt.args
+    if name in {"perp", "cosconst", "sinconst", "tanconst"}:
+        points = [arg for arg in args[:4] if isinstance(arg, Point)]
+        payload["points"] = [_point_payload(point) for point in points]
+    if name == "perp" and len(args) >= 4:
+        a, b, c, d = args[:4]
+        if all(isinstance(p, Point) for p in (a, b, c, d)):
+            import numpy as np
+
+            v0 = a.num - b.num
+            v1 = c.num - d.num
+            n0 = np.hypot(v0.x, v0.y)
+            n1 = np.hypot(v1.x, v1.y)
+            raw_angle = (np.arctan2(v1.y, v1.x) - np.arctan2(v0.y, v0.x)) % pi
+            normalized_angle = 0.0 if close_enough(raw_angle, pi) else raw_angle
+            payload.update(
+                {
+                    "perp_angle_rad": float(normalized_angle),
+                    "perp_angle_deg": float(normalized_angle * 180.0 / pi),
+                    "perp_delta_from_90_deg": float(abs(normalized_angle - pi / 2) * 180.0 / pi),
+                    "line_norms": [float(n0), float(n1)],
+                }
+            )
+    if name in {"cosconst", "sinconst", "tanconst"} and len(args) >= 4:
+        a, b, c, value = args[:4]
+        if all(isinstance(p, Point) for p in (a, b, c)):
+            ang = ordinary_angle(a.num, b.num, c.num)
+            payload.update(
+                {
+                    "ordinary_angle_rad": None if ang is None else float(ang),
+                    "ordinary_angle_deg": None if ang is None else float(ang * 180.0 / pi),
+                    "target_value": str(value),
+                }
+            )
+    return payload
+
+
+def _trace_bridge_event(event: str, dep_graph, tokens: tuple[str, ...], suffix: str, **payload) -> None:
+    trace_out = os.environ.get("GENESISGEO_ANGLE_BRIDGE_TRACE_OUT")
+    if not trace_out:
+        return
+    record = {
+        "event": event,
+        "suffix": suffix,
+        "tokens": list(tokens),
+        "graph_size": len(getattr(dep_graph, "hyper_graph", {})),
+    }
+    record.update(payload)
+    try:
+        path = Path(trace_out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        return
 
 
 def _add_bridge_with_why(dep_graph, tokens: tuple[str, ...], suffix: str, why: tuple) -> None:
@@ -89,15 +193,53 @@ def _add_bridge_with_why(dep_graph, tokens: tuple[str, ...], suffix: str, why: t
 
     stmt = Statement.from_tokens(tokens, dep_graph)
     if stmt is None:
+        _trace_bridge_event("angle_bridge_parse_failed", dep_graph, tokens, suffix)
         return
     if not why:
+        _trace_bridge_event(
+            "angle_bridge_missing_why",
+            dep_graph,
+            tokens,
+            suffix,
+            statement=stmt.to_str(),
+        )
         return
     dep = Dependency.mk(stmt, f"Angle3Bridge[{suffix}]", why)
     if stmt not in dep_graph.hyper_graph:
+        numerical_ok = stmt.check_numerical()
+        _trace_bridge_event(
+            "angle_bridge_attempt",
+            dep_graph,
+            tokens,
+            suffix,
+            statement=stmt.to_str(),
+            numerical_ok=numerical_ok,
+            why=[w.to_str() for w in why],
+            **_bridge_numeric_payload(stmt),
+        )
         try:
             dep.add()
-        except Exception:
+        except Exception as exc:
+            _trace_bridge_event(
+                "angle_bridge_add_failed",
+                dep_graph,
+                tokens,
+                suffix,
+                statement=stmt.to_str(),
+                numerical_ok=numerical_ok,
+                error=str(exc),
+                why=[w.to_str() for w in why],
+                **_bridge_numeric_payload(stmt),
+            )
             return
+        _trace_bridge_event(
+            "angle_bridge_added",
+            dep_graph,
+            tokens,
+            suffix,
+            statement=stmt.to_str(),
+            why=[w.to_str() for w in why],
+        )
 
 
 def _ensure_numeric_stmt(dep_graph, tokens: tuple[str, ...]):
@@ -171,21 +313,39 @@ def _propagate_from_ray_relation(dep: Dependency, relation_name: str) -> None:
         )
 
 
-def _topology_variants(a: Point, b: Point, c: Point, dep_graph):
-    if not _allow_numeric_topology():
+def _topology_variants(
+    a: Point,
+    b: Point,
+    c: Point,
+    dep_graph,
+    *,
+    allow_numeric: bool = True,
+):
+    if allow_numeric and not _allow_numeric_topology():
         return []
     variants: list[tuple[str, object, tuple[str, str, str]]] = []
+
+    def topology_stmt(tokens: tuple[str, ...]):
+        if allow_numeric:
+            return _ensure_numeric_stmt(dep_graph, tokens)
+        from newclid.statement import Statement
+
+        stmt = Statement.from_tokens(tokens, dep_graph)
+        if stmt is None or stmt not in dep_graph.hyper_graph:
+            return None
+        return stmt
+
     for t in _other_points(dep_graph, {a.name, b.name, c.name}, visible_from=b):
-        same_right = _ensure_numeric_stmt(dep_graph, ("same_ray", c.name, b.name, t.name))
+        same_right = topology_stmt(("same_ray", c.name, b.name, t.name))
         if same_right is not None:
             variants.append(("same", same_right, (a.name, b.name, t.name)))
-        opp_right = _ensure_numeric_stmt(dep_graph, ("opp_ray", c.name, b.name, t.name))
+        opp_right = topology_stmt(("opp_ray", c.name, b.name, t.name))
         if opp_right is not None:
             variants.append(("opp", opp_right, (a.name, b.name, t.name)))
-        same_left = _ensure_numeric_stmt(dep_graph, ("same_ray", a.name, b.name, t.name))
+        same_left = topology_stmt(("same_ray", a.name, b.name, t.name))
         if same_left is not None:
             variants.append(("same", same_left, (t.name, b.name, c.name)))
-        opp_left = _ensure_numeric_stmt(dep_graph, ("opp_ray", a.name, b.name, t.name))
+        opp_left = topology_stmt(("opp_ray", a.name, b.name, t.name))
         if opp_left is not None:
             variants.append(("opp", opp_left, (t.name, b.name, c.name)))
     return variants
@@ -380,6 +540,8 @@ def resolve_eqangle_to_angle3_relation(
     *,
     materialize_numeric_topology: bool = True,
 ):
+    """Compatibility adapter for the data-generation angle feedback path."""
+
     if len(args) < 8:
         return None
     try:
@@ -511,8 +673,9 @@ def bridge_from_perp(dep: Dependency) -> None:
 
 
 def bridge_from_eqangle(dep: Dependency) -> None:
-    # An angle3 relation converted to eqangle loses the orientation of its
-    # rays. Do not immediately convert that relation back again.
+    # Do not immediately reverse an angle3 relation through eqangle. The
+    # intermediate relation is unoriented, so resolving it again can flip a
+    # valid equality into a supplementary-angle fact.
     if (
         dep.reason == "Angle3Bridge[angle3_relation_to_eqangle]"
         and any(
@@ -520,54 +683,81 @@ def bridge_from_eqangle(dep: Dependency) -> None:
             for statement in dep.why
         )
     ):
-        return
-    relation = resolve_eqangle_to_angle3_relation(
-        dep.statement.dep_graph,
-        dep.statement.args,
-        materialize_numeric_topology=True,
-    )
-    if relation is None:
-        return
-    predicate_name, angle_args, why = relation
-    try:
-        points = tuple(
-            dep.statement.dep_graph.symbols_graph.name2node[name]
-            for name in angle_args
+        _trace_bridge_event(
+            "angle_bridge_skip_roundtrip",
+            dep.statement.dep_graph,
+            tuple(str(arg) for arg in dep.statement.args),
+            "eqangle_to_angle3_relation",
+            statement=dep.statement.to_str(),
+            reason="angle3_relation_to_eqangle_roundtrip",
+            why=[statement.to_str() for statement in dep.why],
         )
-        left_angle = ordinary_angle(points[0].num, points[1].num, points[2].num)
-        right_angle = ordinary_angle(points[3].num, points[4].num, points[5].num)
-    except Exception:
         return
-    if left_angle is None or right_angle is None:
+
+    a, b, c, d, e, f, g, h = dep.statement.args
+    left = resolve_line_pair_to_angle3(dep.statement.dep_graph, a, b, c, d)
+    right = resolve_line_pair_to_angle3(dep.statement.dep_graph, e, f, g, h)
+    if left is None or right is None:
         return
-    if close_enough(left_angle, right_angle):
-        predicate_name = "angle3_eq"
-    elif close_enough(left_angle + right_angle, pi):
-        predicate_name = "angle3_supp"
+    (l1, lv, l2), left_parity, left_why = left
+    (r1, rv, r2), right_parity, right_why = right
+    parity_predicate_name = "angle3_eq" if (left_parity ^ right_parity) == 0 else "angle3_supp"
+    predicate_name = parity_predicate_name
+    classification = "parity"
+    left_angle = None
+    right_angle = None
+    classification_error = None
+
+    # eqangle is a relation between unoriented support lines. When numeric
+    # coordinates are available, classify the actual three-point angles; the
+    # endpoint parity is only a fallback hint and must not override a reliable
+    # numeric classification.
+    try:
+        left_angle = ordinary_angle(l1.num, lv.num, l2.num)
+        right_angle = ordinary_angle(r1.num, rv.num, r2.num)
+    except Exception as exc:
+        classification_error = str(exc)
+
+    if left_angle is not None and right_angle is not None:
+        if close_enough(left_angle, right_angle):
+            predicate_name = "angle3_eq"
+            classification = "numeric_equal"
+        elif close_enough(left_angle + right_angle, pi):
+            predicate_name = "angle3_supp"
+            classification = "numeric_supplementary"
+        else:
+            classification = "numeric_inconclusive"
     else:
-        # Unoriented support-line equality alone is insufficient to classify
-        # the ordered three-point angles.
-        return
-    _add_bridge_with_why(
+        classification = "numeric_unavailable"
+
+    _trace_bridge_event(
+        "angle_bridge_classification",
         dep.statement.dep_graph,
-        (predicate_name, *angle_args),
+        tuple(str(arg) for arg in dep.statement.args),
         "eqangle_to_angle3_relation",
-        _dedup_why((dep.statement,) + why),
+        statement=dep.statement.to_str(),
+        resolved_left=f"{l1.name} {lv.name} {l2.name}",
+        resolved_right=f"{r1.name} {rv.name} {r2.name}",
+        left_parity=left_parity,
+        right_parity=right_parity,
+        parity_predicate=parity_predicate_name,
+        predicate=predicate_name,
+        classification=classification,
+        left_angle_rad=left_angle,
+        right_angle_rad=right_angle,
+        error=classification_error,
     )
 
-
-def bridge_from_aconst(dep: Dependency) -> None:
-    a, b, c, d, value = dep.statement.args
-    resolved = resolve_line_pair_to_angle3(dep.statement.dep_graph, a, b, c, d)
-    if resolved is None:
+    # Without a reliable numeric orientation, do not materialize a guessed
+    # equality/supplement relation from unoriented support lines.
+    if classification in {"numeric_inconclusive", "numeric_unavailable"}:
         return
-    (x, o, y), parity, why = resolved
-    bridged = value if parity == 0 else Fraction(1, 1) - value
+
     _add_bridge_with_why(
         dep.statement.dep_graph,
-        ("angle3_const", x.name, o.name, y.name, fraction_to_ordinary_angle(bridged)),
-        "aconst_to_angle3_const",
-        _dedup_why((dep.statement,) + why),
+        (predicate_name, l1.name, lv.name, l2.name, r1.name, rv.name, r2.name),
+        "eqangle_to_angle3_relation",
+        _dedup_why((dep.statement,) + left_why + right_why),
     )
 
 
@@ -647,20 +837,11 @@ def bridge_from_angle3_const(dep: Dependency) -> None:
                 ("cosconst", a.name, b.name, c.name, trig_value_to_token(trig_value)),
                 "angle3_const_to_cosconst",
             )
-    # Keep only the oriented value. Reverse rays are handled by the bridge
-    # from aconst, rather than by eagerly injecting a supplementary value.
-    _add_bridge(
-        dep,
-        (
-            "aconst",
-            a.name,
-            b.name,
-            b.name,
-            c.name,
-            fraction_to_ordinary_angle(value),
-        ),
-        "angle3_const_to_aconst",
-    )
+    # Do not lower an ordinary three-point angle into ``aconst``.  ``aconst``
+    # represents an oriented support-line angle modulo pi, so the round trip
+    # aconst -> angle3_const can manufacture a supplementary angle and poison
+    # the exact angle system.  Line-angle consumers should use explicit
+    # aconst premises or their dedicated line relations instead.
     for relation, topo_stmt, triple in _topology_variants(a, b, c, dep.statement.dep_graph):
         propagated = value if relation == "same" else Fraction(1, 1) - value
         _add_bridge_with_why(
@@ -786,8 +967,32 @@ def bridge_from_angle3_relation_to_trig(dep: Dependency) -> None:
 def bridge_from_angle3_relation(dep: Dependency) -> None:
     a, b, c, d, e, f = dep.statement.args
     is_supp = dep.statement.predicate.NAME == "angle3_supp"
-    for relation, topo_stmt, triple in _topology_variants(a, b, c, dep.statement.dep_graph):
+    fallback_correctness = fallback_correctness_policy_enabled(
+        dep.statement.dep_graph
+    )
+    # A three-point angle equality is an ordinary (unoriented) angle fact.
+    # It does not determine one globally valid ordered-line ``eqangle``:
+    # direct and reflected uses require different line-pair orderings.  Keep
+    # angle3 facts in the angle layer; triangle matchers consume them directly
+    # and generic eqangle rules only use strict eqangle facts/line aliases.
+    # A computed angle constant is already a terminal symbolic result. Expanding
+    # it through every numerically plausible ray eagerly materializes topology
+    # facts and can recursively trigger hundreds of angle aliases. Reuse only
+    # topology facts that are already justified; missing topology remains
+    # available through the matcher/closure lazy topology paths.
+    for relation, topo_stmt, triple in _topology_variants(
+        a,
+        b,
+        c,
+        dep.statement.dep_graph,
+        allow_numeric=not fallback_correctness,
+    ):
         predicate_name = "angle3_supp" if (is_supp ^ (relation == "opp")) else "angle3_eq"
+        # Replacing a ray can turn a relation into ``∠XYZ = ∠XYZ``.  That is
+        # only an identity, not a new DDAR fact, and must never become a
+        # teaching edge (GeoAux_318 previously rendered this as ADO = ADO).
+        if _canonical_angle_key(*triple) == _canonical_angle_key(d.name, e.name, f.name):
+            continue
         _add_bridge_with_why(
             dep.statement.dep_graph,
             (predicate_name, triple[0], triple[1], triple[2], d.name, e.name, f.name),
@@ -796,6 +1001,8 @@ def bridge_from_angle3_relation(dep: Dependency) -> None:
         )
     for relation, topo_stmt, triple in _topology_variants(d, e, f, dep.statement.dep_graph):
         predicate_name = "angle3_supp" if (is_supp ^ (relation == "opp")) else "angle3_eq"
+        if _canonical_angle_key(a.name, b.name, c.name) == _canonical_angle_key(*triple):
+            continue
         _add_bridge_with_why(
             dep.statement.dep_graph,
             (predicate_name, a.name, b.name, c.name, triple[0], triple[1], triple[2]),
@@ -811,8 +1018,6 @@ def apply_predicate_bridges(dep: Dependency) -> None:
         bridge_from_perp(dep)
     elif name == "eqangle":
         bridge_from_eqangle(dep)
-    elif name == "aconst":
-        bridge_from_aconst(dep)
     elif name == "coll":
         bridge_from_coll(dep)
     elif name == "between":

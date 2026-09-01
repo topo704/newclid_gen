@@ -8,7 +8,7 @@ from numpy import pi
 from numpy.random import Generator
 
 from newclid.algebraic_reasoning.algebraic_manipulator import config as ar_config
-from newclid.dependencies.dependency import Dependency
+from newclid.dependencies.dependency import Dependency, NUMERIC_COMPUTE
 from newclid.dependencies.symbols import Point
 from newclid.numerical import close_enough
 from newclid.numerical.draw_figure import PALETTE, draw_angle, draw_segment
@@ -16,6 +16,7 @@ from newclid.numerical.ordinary_angles import ordinary_angle
 from newclid.predicates.affine_metric import Angle3Affine, Angle3AffineTerm
 from newclid.predicates.angle_bridge import apply_predicate_bridges
 from newclid.predicates.predicate import Predicate
+from newclid.symbolic_fallback import fallback_correctness_policy_enabled
 from newclid.tools import (
     fraction_to_len,
     fraction_to_ordinary_angle,
@@ -170,7 +171,17 @@ class Angle3Const(Predicate):
                 (((Angle3AffineTerm(a, b, c, 1),), -value)),
             )
             dep.with_new(affine).add(skip_numerical_check=True)
-        apply_predicate_bridges(dep)
+        # A solved angle3_compute goal is a terminal exact fact. Eagerly
+        # lowering it to line-angle/trig/topology aliases can recursively fan
+        # out through every visible ray and dominate the entire solve time.
+        # Keep normal premise/theorem bridges unchanged; compute consumers can
+        # read the exact angle3_const directly from the dependency graph.
+        suppress_fallback_compute_bridges = (
+            fallback_correctness_policy_enabled(dep.statement.dep_graph)
+            and dep.reason.startswith(f"{NUMERIC_COMPUTE}|goal=angle3_compute")
+        )
+        if not suppress_fallback_compute_bridges:
+            apply_predicate_bridges(dep)
 
     @classmethod
     def check(cls, statement: "Statement") -> bool:
@@ -289,7 +300,12 @@ class Angle3Value(Predicate):
     @classmethod
     def add(cls, dep: Dependency) -> None:
         dep.statement.dep_graph.ar.angle3_system.add_value(dep.statement)
-        apply_predicate_bridges(dep)
+        suppress_fallback_compute_bridges = (
+            fallback_correctness_policy_enabled(dep.statement.dep_graph)
+            and dep.reason.startswith(f"{NUMERIC_COMPUTE}|goal=angle3_compute")
+        )
+        if not suppress_fallback_compute_bridges:
+            apply_predicate_bridges(dep)
 
     @classmethod
     def check(cls, statement: "Statement") -> bool:

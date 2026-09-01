@@ -7,19 +7,18 @@ from typing import TYPE_CHECKING, Collection, Optional, Set
 from newclid.dependencies.dependency import IN_PREMISES, NUMERICAL_CHECK, TRIVIAL
 from newclid.dependencies.symbols import Point
 from newclid.dependencies.symbols_graph import SymbolsGraph
+from newclid.dependencies.visible_segment_bridge import (
+    visible_segments_for_predicate,
+)
 from newclid.numerical import close_enough
 from newclid.numerical.ordinary_angles import ordinary_angle
-import importlib
 try:
     from pyvis.network import Network  # type: ignore
 except Exception:  # pragma: no cover
     from newclid.tools import Network  # type: ignore
 from newclid.statement import Statement
 try:
-    # ``from . import geometry`` can observe the partially initialized
-    # ``newclid.dependencies`` package and incorrectly fall back even when the
-    # matching native extension is available (notably CPython 3.11 on Windows).
-    geometry = importlib.import_module(f"{__package__}.geometry")
+    from . import geometry
 except Exception:  # pragma: no cover
     class _GeometryFallback:
         @staticmethod
@@ -102,8 +101,8 @@ class DependencyGraph:
         self.numerical_checked_para: list[tuple[str, ...]] = []
         self.numerical_checked_perp: list[tuple[str, ...]] = []
         self.numerical_checked_angle3_eq: list[tuple[str, ...]] = []
-        # Coordinate-derived relations are optional matcher accelerators, not
-        # symbolic proof premises.  A strict metric build enables this flag.
+        # Numeric candidate caches are an optional metric-build accelerator.
+        # They must never be used as symbolic-fallback proof seeds.
         self.metric_candidate_acceleration_enabled: bool = False
         self.soft_build_mode: bool = False
         self.relax_matcher_numerical_checks: bool = False
@@ -111,6 +110,14 @@ class DependencyGraph:
         self.relaxed_numerical_statements: set[Statement] = set()
         self.metric_verified_perp_statements: set[Statement] = set()
         self.explicit_premise_statements: set[Statement] = set()
+        self.symbolic_fallback_mode: bool = False
+        self.symbolic_fallback_topology_tolerance: float = 1e-2
+        self.symbolic_fallback_prior_report: dict[str, object] = {}
+        self.lazy_topology_checked_count: int = 0
+        self.lazy_topology_accepted_count: int = 0
+        self.lazy_topology_rejected_count: int = 0
+        self.lazy_topology_cached_count: int = 0
+        self.lazy_topology_rejected_statements: set[str] = set()
         self.algebraic_epoch = 0
         self.algebraic_emitted_statements: set[Statement] = set()
         self.algebraic_last_report: dict[str, object] = {}
@@ -193,6 +200,27 @@ class DependencyGraph:
         if not self.use_visual_segments:
             return 0
         segments = self._visible_segments_implied_by_constant(statement)
+        before = len(self.visible_segments)
+        self.add_visible_segments(segments)
+        return len(self.visible_segments) - before
+
+    def ensure_visible_segments_for_explicit_predicate(self, statement: "Statement") -> int:
+        """Add visible edges implied by explicit geometric DSL predicates.
+
+        This is intentionally limited to explicit premises; derived facts
+        should not silently change the input figure after rendering.  The
+        predicate-to-edge mapping lives in ``visible_segment_bridge`` so the
+        metric and non-metric build paths use identical semantics.
+        """
+
+        if not self.use_visual_segments:
+            return 0
+        segments = visible_segments_for_predicate(
+            statement.predicate.NAME,
+            statement.args,
+        )
+        if not segments:
+            return 0
         before = len(self.visible_segments)
         self.add_visible_segments(segments)
         return len(self.visible_segments) - before
@@ -344,6 +372,19 @@ class DependencyGraph:
 
     def obtain_numerical_checked_premises(self):
         points = self.symbols_graph.nodes_of_type(Point)
+        # A copied DDAR state can temporarily be symbolic-only when the
+        # metric builder has not produced coordinates for every point.  The
+        # native geometry routines require one coordinate row per point and
+        # their integer indices must stay aligned with ``points``.  Do not
+        # read ``point.num`` unconditionally; strict graph facts remain
+        # available to DDAR and the numeric cache can be rebuilt after a
+        # successful metric materialization.
+        if any(getattr(point, "num", None) is None for point in points):
+            logging.debug(
+                "skip numerical premise cache: %d point(s) have no coordinates",
+                sum(getattr(point, "num", None) is None for point in points),
+            )
+            return
         point_coords = [(point.num.x, point.num.y) for point in points]
 
         angle_ids, ratio_ids = geometry.process_points(point_coords)

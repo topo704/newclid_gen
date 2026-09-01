@@ -33,6 +33,11 @@ class ComputeInterventionResult:
     # Angle affine values are solved from the immutable S0 angle equation pool.
     # They are usable as base inputs, but are not new feedback A goals.
     base_angle_compute_goals: tuple[str, ...] = ()
+    # A base-direct certificate proves that a quantity is computable in one
+    # teaching step from the immutable problem state.  It is deliberately not
+    # a candidate: the quantity may be used as an expandable B goal, but may
+    # never re-enter the A pool through a later closure/support-plan route.
+    base_direct_certificates: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,11 +48,63 @@ class ComputeInterventionResult:
                 name: result.to_dict() for name, result in self.branch_results.items()
             },
             "base_angle_compute_goals": list(self.base_angle_compute_goals),
+            "base_direct_certificates": list(self.base_direct_certificates),
+            "base_direct_a_forbidden_symbols": [
+                str(item.get("target_symbol"))
+                for item in self.base_direct_certificates
+                if isinstance(item, Mapping) and item.get("target_symbol")
+            ],
         }
 
 
 def _constant_names(constants: Mapping[Any, KnownConstant]) -> set[str]:
     return {symbol_name(symbol) for symbol in constants}
+
+
+def _ddar_direct_angle_seed_events(
+    constants: Mapping[Any, KnownConstant],
+) -> tuple[ConstantEvent, ...]:
+    """Expose root DDAR angle values as replayable teaching leaves.
+
+    DDAR may determine an angle while constructing ``state.known_constants``.
+    Such a value is execution-available but, unlike a propagated formula, had
+    no ``ConstantEvent``.  Without this seed the exporter later sees only a
+    much longer closure reconstruction of the same angle.  These events are
+    B-only leaves: candidates still require a newly discovered A target.
+    """
+
+    events: list[ConstantEvent] = []
+    for constant in sorted(constants.values(), key=lambda item: symbol_name(item.symbol)):
+        if constant.source != "ddar" or constant.domain != "angle3":
+            continue
+        if not constant.compute_goal or _angle_parts(constant.symbol) is None:
+            continue
+        symbol = symbol_name(constant.symbol)
+        events.append(
+            ConstantEvent(
+                event_id=f"base_direct:ddar:{symbol}",
+                constant=constant,
+                branch="base_direct_ddar",
+                round_index=0,
+                witness_formula_id="ddar_direct_angle",
+                presentation_evidence=(
+                    {
+                        "evidence_type": "ddar_direct_angle_leaf",
+                        "formula_id": "ddar_direct_angle",
+                        "formula_name": "ddar_direct_angle",
+                        "equation": f"Eq({symbol}, {constant.value})",
+                        "symbols": [symbol],
+                        "source_statements": [],
+                        "metadata": {
+                            "kind": "base_direct_leaf",
+                            "source": "ddar",
+                            "replayable_from_root": True,
+                        },
+                    },
+                ),
+            )
+        )
+    return tuple(events)
 
 
 def _angle_parts(symbol: Any) -> tuple[str, str, str] | None:
@@ -242,6 +299,8 @@ def _expand_angle_trig_constants(
             existing_names.add(symbol_name(symbol))
             parent = source_events.get(symbol_name(constant.symbol))
             if parent is not None:
+                angle_symbol_name = symbol_name(constant.symbol)
+                trig_symbol_name = symbol_name(symbol)
                 events.append(
                     ConstantEvent(
                         event_id=f"{branch}:{start_round + offset:02d}:{symbol_name(symbol)}",
@@ -250,6 +309,27 @@ def _expand_angle_trig_constants(
                         round_index=start_round + offset,
                         witness_formula_id="angle_to_trig",
                         support_event_ids=(parent.event_id,),
+                        known_names_before=tuple(sorted(existing_names)),
+                        effective_input_symbols=(angle_symbol_name,),
+                        presentation_evidence=(
+                            {
+                                "evidence_type": "deterministic_domain_bridge",
+                                "formula_id": "angle_to_trig",
+                                "formula_name": "angle_to_trig",
+                                "equation": (
+                                    f"Eq({trig_symbol_name}, "
+                                    f"{kind}(pi*{angle_symbol_name}))"
+                                ),
+                                "symbols": [angle_symbol_name, trig_symbol_name],
+                                "source_statements": [],
+                                "metadata": {
+                                    "bridge": "angle3_to_trig",
+                                    "trig_kind": kind,
+                                    "input_angle_goal": constant.compute_goal,
+                                    "output_trig_goal": derived.compute_goal,
+                                },
+                            },
+                        ),
                     )
                 )
     return expanded, tuple(events)
@@ -1008,16 +1088,24 @@ def discover_compute_candidates(
 ) -> ComputeInterventionResult:
     """Discover A only after a domain-local branch adds new actionable constants B."""
 
-    baseline_constants, _ = _expand_angle_trig_constants(
+    baseline_constants, baseline_trig_events = _expand_angle_trig_constants(
         state.known_constants,
         branch="baseline",
         start_round=0,
+    )
+    # Preserve DDAR-direct angle values as explicit B leaves.  Their derived
+    # trig constants are intentionally not separate leaves: the angle itself
+    # must be materialised first when a cross-domain formula needs it.
+    baseline_seed_events = (
+        *_ddar_direct_angle_seed_events(baseline_constants),
+        *baseline_trig_events,
     )
     private_baseline = propagate_formula_pool(
         initial_constants=baseline_constants,
         formula_pool=state.length_pool,
         relative_facts=state.relative_facts,
         branch="baseline_private_length",
+        initial_events=baseline_seed_events,
         source_for_new_constants="private",
     )
     baseline = propagate_formula_pool(
@@ -1025,6 +1113,7 @@ def discover_compute_candidates(
         formula_pool=state.cross_domain_pool,
         relative_facts=state.relative_facts,
         branch="baseline",
+        initial_events=private_baseline.events,
         source_for_new_constants="private",
     )
     baseline_names = _constant_names(baseline.known_constants)
@@ -1053,7 +1142,7 @@ def discover_compute_candidates(
         formula_pool=state.cross_domain_pool,
         relative_facts=state.relative_facts,
         branch="angle",
-        initial_events=angle_seed_events,
+        initial_events=(*baseline.events, *angle_seed_events),
     )
     branch_results["angle"] = angle_result
     candidates.extend(

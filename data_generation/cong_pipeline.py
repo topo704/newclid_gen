@@ -16,6 +16,7 @@ from newclid.data_generation.candidate_probe import (
 from newclid.data_generation.state_fingerprint import proof_state_fingerprint
 from newclid.data_generation.visual_hints import (
     VisualHints,
+    augment_visual_hints_from_problem,
     canonicalize_visual_hints,
     load_visual_hints,
     validate_visual_hints,
@@ -141,6 +142,7 @@ def _build_solver(
         problem.points(),
         keep_unknown=False,
     )
+    hints = augment_visual_hints_from_problem(hints, problem)
     builder = (
         GeometricSolverBuilder(seed=seed)
         .load_problem(problem)
@@ -171,6 +173,7 @@ def _build_solver(
             continuation_angle_scale=0.1,
             carrier_parameterization=True,
         )
+        .with_metric_candidate_validation(enabled=True)
     )
     return problem, builder, builder.build(max_attempts=metric_max_attempts)
 

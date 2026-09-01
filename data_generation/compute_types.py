@@ -34,6 +34,83 @@ def _expr_text(value: Any) -> str:
     return getattr(value, "name", None) or str(value)
 
 
+def serialize_dependency_proof(
+    statement: Any,
+    *,
+    max_depth: int = 8,
+    seen: set[str] | None = None,
+) -> dict[str, Any]:
+    """Serialize the DDAR certificate attached to ``statement``.
+
+    Algebraic formula pools keep only the equation and a one-hop list of
+    source statements.  That is sufficient for solving, but it loses the
+    distinction between a DSL premise and a conclusion produced by DDAR.
+    Statements retain their originating dependency graph, so we can preserve
+    a bounded proof tree here without importing any solver implementation.
+    The result is JSON-compatible and is used as presentation/audit evidence;
+    it never changes the numerical closure.
+    """
+
+    def text_of(item: Any) -> str:
+        try:
+            value = item.to_str() if hasattr(item, "to_str") else str(item)
+        except Exception:
+            value = str(item)
+        return " ".join(str(value).strip().split())
+
+    text = text_of(statement)
+    key = text or repr(statement)
+    visited = set(seen or ())
+    predicate = getattr(getattr(statement, "predicate", None), "NAME", "")
+    if not predicate and text:
+        predicate = text.split(None, 1)[0]
+
+    graph = getattr(statement, "dep_graph", None)
+    dependency = None
+    if graph is not None:
+        try:
+            dependency = getattr(graph, "hyper_graph", {}).get(statement)
+        except (TypeError, AttributeError):
+            dependency = None
+
+    reason = str(getattr(dependency, "reason", "") or "") if dependency else ""
+    premise = reason.strip().casefold() in {"premise", "assumption", "given"}
+    result: dict[str, Any] = {
+        "statement": text,
+        "predicate": str(predicate or ""),
+        "source_kind": "premise" if premise or dependency is None else "ddar_derived",
+        "reason": reason,
+        "premises": [],
+        "complete": True,
+    }
+    if dependency is None:
+        # A statement with no hyper-edge is either an explicit premise from a
+        # lightweight graph snapshot or an unavailable legacy record.  The
+        # distinction is retained in ``source_kind``; callers can decide how
+        # conservative to be when rendering it.
+        return result
+    if key in visited:
+        result["complete"] = False
+        result["cycle"] = True
+        return result
+    if max_depth <= 0:
+        result["complete"] = False
+        result["truncated"] = True
+        return result
+    visited.add(key)
+    children = []
+    for child in getattr(dependency, "why", ()) or ():
+        children.append(
+            serialize_dependency_proof(
+                child,
+                max_depth=max_depth - 1,
+                seen=visited,
+            )
+        )
+    result["premises"] = children
+    return result
+
+
 @dataclass(frozen=True)
 class KnownConstant:
     symbol: Any
@@ -102,11 +179,30 @@ class ConstantEvent:
     # to the base solver's shared constant table.
     known_names_before: tuple[str, ...] = ()
     effective_input_symbols: tuple[str, ...] = ()
+    # ``effective_input_symbols`` records every symbol substituted by the
+    # numeric closure.  The teaching planner needs the same information under
+    # an explicit name: these are values which have to be materialized before
+    # replaying this compute step.  Structural proof facts (DDAR, ray aliases,
+    # congruence, etc.) deliberately live in ``structural_proof_bundle`` and
+    # are not expanded into compute-chain nodes.
+    materialization_input_symbols: tuple[str, ...] = ()
+    structural_proof_bundle: dict[str, Any] = field(default_factory=dict)
     # When a numeric affine closure is the execution mechanism, this preserves
     # the geometrically meaningful formula instances that supplied its minimal
     # support.  It is deliberately separate from ``witness_formula_id``: the
     # latter remains an exact replay/debug operator.
     presentation_evidence: tuple[dict[str, Any], ...] = ()
+    # Preserve the geometric formula when a nonlinear metric relation is
+    # linearised before it reaches the affine closure.  The language layer
+    # must not mistake a solved residual such as ``AC - 5 = 0`` for the
+    # original geometric reasoning.
+    linearization_trace: tuple[dict[str, Any], ...] = ()
+    # A numeric substitution may expose a different execution target from the
+    # formula's semantic output.  For example, a Pythagorean relation may
+    # first determine ``BE`` and then use ``BE = DE`` to materialize ``DE``.
+    # Keep that ordered semantic certificate so pedagogical planning never
+    # reverses the dependency merely because the numeric elimination did.
+    semantic_steps: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,7 +215,11 @@ class ConstantEvent:
             "support_formula_ids": list(self.support_formula_ids),
             "known_names_before": list(self.known_names_before),
             "effective_input_symbols": list(self.effective_input_symbols),
+            "materialization_input_symbols": list(self.materialization_input_symbols),
+            "structural_proof_bundle": self.structural_proof_bundle,
             "presentation_evidence": list(self.presentation_evidence),
+            "linearization_trace": list(self.linearization_trace),
+            "semantic_steps": list(self.semantic_steps),
         }
 
 
@@ -176,6 +276,61 @@ class FormulaPool:
                 )
             },
         }
+
+
+def hydrate_formula_pool_provenance(pool: FormulaPool, dep_graph: Any) -> None:
+    """Attach DDAR ancestry to formulas whose sources are statements.
+
+    Formula builders intentionally keep a compact string representation for
+    ``source_statements``.  This helper resolves those strings against the
+    live dependency graph and stores a bounded proof bundle in metadata.  It
+    is shared by length and cross-domain pools so every DDAR-derived formula
+    follows the same provenance contract.
+    """
+
+    try:
+        statements = tuple(dep_graph.hyper_graph)
+    except Exception:
+        return
+    by_text: dict[str, Any] = {}
+    for statement in statements:
+        try:
+            text = statement.to_str() if hasattr(statement, "to_str") else str(statement)
+        except Exception:
+            text = str(statement)
+        text = " ".join(str(text).strip().split())
+        if text:
+            by_text.setdefault(text, statement)
+    if not by_text:
+        return
+    for instance in pool.instances.values():
+        roots = [
+            serialize_dependency_proof(by_text[normalized])
+            for value in instance.source_statements
+            for normalized in (" ".join(str(value).strip().split()),)
+            if normalized in by_text
+        ]
+        if not roots:
+            continue
+        metadata = dict(instance.metadata or {})
+        existing = metadata.get("ddar_proof_bundle")
+        if isinstance(existing, Mapping) and existing.get("roots"):
+            continue
+        complete = all(bool(root.get("complete", True)) for root in roots)
+        source_kind = (
+            "premise"
+            if all(str(root.get("source_kind") or "") == "premise" for root in roots)
+            else "ddar_derived"
+        )
+        metadata["ddar_proof_bundle"] = {
+            "roots": roots,
+            "complete": complete,
+            "source_kind": source_kind,
+        }
+        metadata.setdefault("semantic_origin", instance.formula_name)
+        metadata.setdefault("provenance_kind", source_kind)
+        instance.metadata.clear()
+        instance.metadata.update(metadata)
 
 
 @dataclass(frozen=True)

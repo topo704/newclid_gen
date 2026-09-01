@@ -311,6 +311,13 @@ def solve_one(
                 "skeleton_ncoll_lowerings": list(
                     builder.last_precompile_report.skeleton_ncoll_lowerings
                 ),
+                "skeleton_cycle_diagnostics": list(
+                    getattr(
+                        builder.last_precompile_report,
+                        "skeleton_cycle_diagnostics",
+                        (),
+                    )
+                ),
                 "metric_predicate_lowerings": list(
                     builder.last_precompile_report.metric_predicate_lowerings
                 ),

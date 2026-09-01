@@ -38,22 +38,6 @@ class AngleClosureContext:
     relevant_names: set[str]
     config: dict[str, Any]
     debug_enabled: bool = False
-    algebraic_manipulator: Any | None = None
-    reject_direct_relation: bool = False
-    allow_graph_writes: bool = True
-
-    @property
-    def ar(self):
-        """Return the explicit algebraic sink for this closure run.
-
-        Ordinary solver calls use the persistent manipulator.  Dataset candidate
-        probes pass a private copy so goal-local angle equations and solve caches
-        cannot mutate the frozen proof state.
-        """
-
-        if self.algebraic_manipulator is not None:
-            return self.algebraic_manipulator
-        return self.dep_graph.ar
 
 
 @dataclass
@@ -84,7 +68,7 @@ def numeric_angle_split_holds(
     *,
     tol: float = 1e-7,
 ) -> bool:
-    """Apply the base angle-closure numeric test to one candidate split ray."""
+    """Keep the data-generation angle-pool compatibility check available."""
 
     outer = ordinary_angle(a.num, o.num, c.num)
     left = ordinary_angle(a.num, o.num, m.num)
@@ -191,7 +175,6 @@ def _base_rule_name(rule_name: str | None) -> str:
         "between_same_right",
         "coll_numeric_topology",
         "eqangle",
-        "aconst",
         "angle3_const",
         "angle3_eq",
         "angle3_supp",
@@ -218,11 +201,10 @@ def _primary_support_metadata(support_metadata: list[dict[str, Any]]) -> dict[st
         "between_same_left": 7,
         "between_same_right": 8,
         "eqangle": 9,
-        "aconst": 10,
-        "angle3_const": 11,
-        "angle3_eq": 12,
-        "angle3_supp": 13,
-        "angle3_affine": 14,
+        "angle3_const": 10,
+        "angle3_eq": 11,
+        "angle3_supp": 12,
+        "angle3_affine": 13,
     }
     return min(
         support_metadata,
@@ -333,7 +315,7 @@ def _refine_human_support(
     support_keys: tuple[str, ...],
     dependencies: tuple[Statement, ...],
 ) -> tuple[tuple[str, ...], tuple[Statement, ...], list[dict[str, Any]]]:
-    angle_system = ctx.ar.angle3_system
+    angle_system = ctx.dep_graph.ar.angle3_system
     metadata = _support_metadata_from_keys(angle_system, support_keys)
     deps = tuple(sorted(set(dependencies), key=repr))
     if deps and any(_stmt_name(stmt) != "angle3_affine" for stmt in deps):
@@ -420,7 +402,7 @@ def build_angle_target(ctx: AngleClosureContext) -> AngleTarget | None:
     if sp is None:
         return None
     goal = ctx.goal
-    angle_system = ctx.ar.angle3_system
+    angle_system = ctx.dep_graph.ar.angle3_system
     name = goal.predicate.NAME
     args = goal.args
     if name == "angle3_compute":
@@ -475,7 +457,7 @@ class AngleEquationExtractor:
     def __init__(self, ctx: AngleClosureContext):
         self.ctx = ctx
         self.dep_graph = ctx.dep_graph
-        self.angle_system = ctx.ar.angle3_system
+        self.angle_system = ctx.dep_graph.ar.angle3_system
         self.blockers: list[dict[str, Any]] = []
         self.added_count = 0
         self.added_keys: list[str] = []
@@ -524,7 +506,14 @@ class AngleEquationExtractor:
         *,
         tol: float = 1e-7,
     ) -> bool:
-        return numeric_angle_split_holds(a, o, m, c, tol=tol)
+        outer = ordinary_angle(a.num, o.num, c.num)
+        left = ordinary_angle(a.num, o.num, m.num)
+        right = ordinary_angle(m.num, o.num, c.num)
+        if outer is None or left is None or right is None:
+            return False
+        if left <= tol or right <= tol or outer <= tol:
+            return False
+        return abs((left + right) - outer) <= tol
 
     def _find_local_split_dependencies(
         self,
@@ -1043,25 +1032,14 @@ class AngleEquationExtractor:
                 if frac in {Fraction(0, 1), Fraction(1, 1)}:
                     self.add_const_equation(x, o, y, frac, [stmt], "angle_closure::para_simple")
 
-    def _apply_aconst_eqangle_rules(self) -> None:
+    def _apply_eqangle_rules(self) -> None:
         if not self.ctx.config.get("angle_closure_allow_numeric_angle_bridge", False):
             return
         for stmt in self.dep_graph.hyper_graph.keys():
             if not self.ctx.solver._stmt_in_relevant(stmt, self.ctx.relevant_names):
                 continue
             name = stmt.predicate.NAME
-            if name == "aconst":
-                a, b, c, d, value = stmt.args
-                triple = _shared_vertex(a, b, c, d)
-                if triple is None:
-                    continue
-                x, o, y = triple
-                ordinary = _ordinary_angle_fraction(x, o, y)
-                if ordinary is None:
-                    continue
-                if ordinary == value or ordinary == Fraction(1, 1) - value:
-                    self.add_const_equation(x, o, y, ordinary, [stmt], "angle_closure::aconst")
-            elif name == "eqangle" and len(stmt.args) >= 8:
+            if name == "eqangle" and len(stmt.args) >= 8:
                 a, b, c, d, e, f, g, h = stmt.args[:8]
                 left = _shared_vertex(a, b, c, d)
                 right = _shared_vertex(e, f, g, h)
@@ -1256,13 +1234,10 @@ class AngleEquationExtractor:
                 self._shape_add_eq(a, d, c, b, c, d, deps, "angle_closure::shape_isosceles_trapezoid_base")
 
     def extract(self) -> dict[str, Any]:
-        if self.ctx.allow_graph_writes:
-            self.shared_vertex_perp_alias_inserted = materialize_shared_vertex_perp_aliases(
-                self.dep_graph,
-                require_visible_legs=True,
-            )
-        else:
-            self.shared_vertex_perp_alias_inserted = 0
+        self.shared_vertex_perp_alias_inserted = materialize_shared_vertex_perp_aliases(
+            self.dep_graph,
+            require_visible_legs=True,
+        )
         self._ensure_goal_triangle_sums()
         self._sync_existing_angle_statements()
         self._add_triangle_sums_for_relevant_angles()
@@ -1270,7 +1245,7 @@ class AngleEquationExtractor:
         self._apply_topology_rules()
         self._apply_parallel_transversal_rules()
         self._apply_shape_angle_rules()
-        self._apply_aconst_eqangle_rules()
+        self._apply_eqangle_rules()
         self._apply_circle_midpoint_rules()
         self._apply_circle_central_inscribed_rules()
         return {
@@ -1287,25 +1262,6 @@ class AngleEquationExtractor:
             "shared_vertex_perp_alias_inserted_count": self.shared_vertex_perp_alias_inserted,
             "blockers": self.blockers,
         }
-
-
-def _original_angle_records(ctx: AngleClosureContext) -> tuple[EquationRecord, ...]:
-    """Freeze the goal-local angle equations before affine elimination."""
-
-    return tuple(ctx.ar.angle3_system._all_records())
-
-
-def _matching_original_angle_records(
-    ctx: AngleClosureContext,
-    relation_expr: Any,
-    records: tuple[EquationRecord, ...],
-) -> tuple[EquationRecord, ...]:
-    matcher = ctx.ar.angle3_system.system
-    return tuple(
-        record
-        for record in records
-        if matcher._relation_expr_matches_record(relation_expr, record)
-    )
 
 
 def run_angle_closure(ctx: AngleClosureContext) -> AngleClosureResult:
@@ -1327,50 +1283,9 @@ def run_angle_closure(ctx: AngleClosureContext) -> AngleClosureResult:
     extract_started = perf_counter()
     extract_debug = extractor.extract()
     extract_elapsed_time = perf_counter() - extract_started
-    angle_system = ctx.ar.angle3_system
+    angle_system = ctx.dep_graph.ar.angle3_system
     goal = ctx.goal
     name = goal.predicate.NAME
-
-    original_records = _original_angle_records(ctx)
-    original_equations = [str(record.eq) for record in original_records]
-    original_fingerprints = [record.equation_fingerprint for record in original_records]
-    if ctx.reject_direct_relation and target.kind in {"zero_relation", "one_relation"}:
-        relation_expr = target.expr
-        if target.kind == "one_relation":
-            relation_expr = sp.simplify(relation_expr - 1)
-        direct_matches = _matching_original_angle_records(
-            ctx, relation_expr, original_records
-        )
-        if direct_matches:
-            debug = {
-                "goal": goal.to_str(),
-                "goal_type": name,
-                "target_kind": target.kind,
-                "target_expr": str(target.expr),
-                "candidate_status": "duplicate",
-                "duplicate_reason": "target_matches_original_equation",
-                "original_equations": original_equations,
-                "original_equation_fingerprints": original_fingerprints,
-                "matching_original_equations": [
-                    str(record.eq) for record in direct_matches
-                ],
-                "matching_original_equation_fingerprints": [
-                    record.equation_fingerprint for record in direct_matches
-                ],
-                "extract_elapsed_time": extract_elapsed_time,
-                **extract_debug,
-            }
-            return AngleClosureResult(
-                goal=goal,
-                solved=False,
-                target_value=None,
-                relation_proved=False,
-                inserted_statement=None,
-                dependency=None,
-                dependencies=tuple(),
-                blockers=extractor.blockers,
-                debug=debug,
-            )
     dependencies: tuple[Statement, ...] = tuple()
     target_value: Fraction | None = None
     relation_proved = False
@@ -1545,8 +1460,6 @@ def run_angle_closure(ctx: AngleClosureContext) -> AngleClosureResult:
         "support_dependencies": [st.to_str() for st in dependencies],
         "support_equation_metadata": support_metadata,
         "primary_equation_metadata": primary_support,
-        "original_equations": original_equations,
-        "original_equation_fingerprints": original_fingerprints,
         "extract_elapsed_time": extract_elapsed_time,
         "promote_elapsed_time": 0.0,
         "affine_query_elapsed_time": affine_query_elapsed_time,

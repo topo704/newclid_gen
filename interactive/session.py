@@ -21,6 +21,7 @@ from newclid.interactive.feedback import format_failure, format_success
 from newclid.interactive.prove_feedback import analyze_prove_feedback
 from newclid.numeric_solver import NumericGoalSolver
 from newclid.statement import Statement
+from newclid.symbolic_fallback import is_topology_statement
 from newclid.tools import (
     atomize,
     fraction_to_len,
@@ -92,6 +93,8 @@ class InteractiveSolverSession:
         self.proof.dep_graph.use_visual_segments = bool(
             self.config.get("use_visual_segments", True)
         )
+        if not self.config.get("ddar_metric_candidate_acceleration", True):
+            self.proof.dep_graph.metric_candidate_acceleration_enabled = False
 
     def _include_premises_in_feedback(self) -> bool:
         return bool(self.config.get("llm_include_premises", False))
@@ -210,12 +213,78 @@ class InteractiveSolverSession:
     def _fact_snapshot(self) -> set[str]:
         return {statement.to_str() for statement in self.proof.dep_graph.hyper_graph}
 
+    def _geometric_fact_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Keep retry diagnostics tied to the strict facts DDAR actually added."""
+        snapshot: dict[str, dict[str, Any]] = {}
+        for statement, dependency in self.proof.dep_graph.hyper_graph.items():
+            snapshot[statement.to_str()] = {
+                "statement": statement.to_str(),
+                "predicate": statement.predicate.NAME,
+                "reason": dependency.reason,
+                "premises": [premise.to_str() for premise in dependency.why],
+            }
+        return snapshot
+
+    def _equation_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Capture persistent algebraic records so DDAR retry gains are auditable."""
+        ar = self.proof.dep_graph.ar
+        systems = {
+            "length": ar.length_system.equations_by_key.values(),
+            "ratio": ar.ratio_system.equations_by_key.values(),
+            "angle3": ar.angle3_system._all_records(),
+            "area3": ar.area3_system.system.equations_by_key.values(),
+            "residual": ar.residual_pool.active.values(),
+        }
+        snapshot: dict[str, dict[str, Any]] = {}
+        for system_name, records in systems.items():
+            for record in records:
+                key = f"{system_name}::{record.canonical_key}"
+                snapshot[key] = {
+                    "system": system_name,
+                    "equation_key": record.canonical_key,
+                    "equation": str(record.eq),
+                    "kind": record.kind,
+                    "source_rule": record.source_rule,
+                    "source_predicates": list(record.source_predicates),
+                    "dependencies": [statement.to_str() for statement in record.dependencies],
+                }
+        return snapshot
+
+    @staticmethod
+    def _snapshot_delta(
+        before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        return [after[key] for key in sorted(after.keys() - before.keys())]
+
+    def _goal_numerical_gate(self, goal: Statement) -> tuple[bool, str]:
+        """Apply numerical checks according to the current build mode.
+
+        Strict builds use the supplied coordinates as a validation source.  In
+        symbolic fallback, ordinary metric goals must be decided by the proof
+        graph/DDAR rather than by YOLO or projected coordinates.  Topological
+        facts remain coordinate-guarded because their point order/orientation
+        is still needed to avoid accepting an invalid fallback configuration.
+        """
+        fallback = bool(
+            getattr(self.proof.dep_graph, "symbolic_fallback_mode", False)
+        )
+        if fallback and not is_topology_statement(goal):
+            return True, "skipped_fallback_metric"
+        if fallback:
+            return goal.check_numerical(), "fallback_topology_guard"
+        return goal.check_numerical(), "strict_metric_check"
+
     def _materialize_if_proved(self, goal: Statement) -> tuple[bool, "Dependency | None", dict[str, Any]]:
         dep_graph = self.proof.dep_graph
         if goal in dep_graph.hyper_graph:
             return True, dep_graph.hyper_graph[goal], {"path": "already_in_hyper_graph"}
-        if not goal.check_numerical():
-            return False, None, {"path": "numerical_check", "unsupported_reason": "numerical_check_failed"}
+        numerical_ok, numerical_mode = self._goal_numerical_gate(goal)
+        if not numerical_ok:
+            return False, None, {
+                "path": "numerical_check",
+                "numerical_check_mode": numerical_mode,
+                "unsupported_reason": "numerical_check_failed",
+            }
         if not goal.predicate.check(goal):
             return False, None, {"path": "predicate_check", "unsupported_reason": "predicate_check_failed"}
         dep = goal.predicate.why(goal)
@@ -234,7 +303,15 @@ class InteractiveSolverSession:
             return self._format_success(goal, dependency=dep, debug=debug, before_facts=before, after_facts=self._fact_snapshot())
 
         agent = DDARN()
-        ddar_debug = agent.run(self.proof, self.rules, timeout=timeout)
+        fallback = bool(
+            getattr(self.proof.dep_graph, "symbolic_fallback_mode", False)
+        )
+        ddar_debug = agent.run(
+            self.proof,
+            self.rules,
+            timeout=timeout,
+            goal_check_mode="logical_only" if fallback else "full",
+        )
         ok, dep, materialize_debug = self._materialize_if_proved(goal)
         if ok:
             debug = {"direct": debug, "ddar": ddar_debug, "materialize": materialize_debug}
@@ -357,16 +434,71 @@ class InteractiveSolverSession:
             return False, "retry_disabled_by_config"
 
         retry_reason = str(result.debug.get("unsupported_reason") or "")
+        retry_goal, _retry_goal_reason = self._compute_retry_goal(goal, result)
+        goal_name = goal.predicate.NAME
+        retryable_rcompute_reasons = {
+            "missing_length_for_ratio",
+            "unsupported_symbolic_ratio",
+        }
+        retryable_affine_reasons = {
+            "affine_relation_not_proven",
+            "numerically_true_but_symbolically_unproven",
+        }
         should_retry_compute = (
-            goal.predicate.NAME == "angle3_compute"
+            goal_name in {"angle3_compute", "angle3_affine"}
             or (
-                goal.predicate.NAME == "lcompute"
+                goal_name == "lcompute"
                 and self.config.get("compute_symbolic_retry_lcompute", False)
             )
             or (
-                goal.predicate.NAME in {"scompute", "scompute_affine"}
+                goal_name in {"scompute", "scompute_affine"}
                 and retry_reason in retryable_scompute_reasons
                 and self.config.get("compute_symbolic_retry_scompute", False)
+            )
+            or (
+                goal_name == "rcompute"
+                and retry_reason in retryable_rcompute_reasons
+                and self.config.get("compute_symbolic_retry_rcompute", False)
+            )
+            or (
+                goal_name == "pcompute"
+                and retry_reason == "missing_perimeter_side"
+                and self.config.get("compute_symbolic_retry_pcompute", False)
+            )
+            or (
+                goal_name == "length_affine"
+                and retry_reason in retryable_affine_reasons
+                and self.config.get("compute_symbolic_retry_length_affine", False)
+            )
+            or (
+                goal_name == "area3_affine"
+                and retry_reason in retryable_affine_reasons
+                and self.config.get("compute_symbolic_retry_area_affine", False)
+            )
+            or (
+                goal_name in {"cos_compute", "sin_compute", "tan_compute"}
+                and retry_goal is not None
+                and self.config.get("compute_symbolic_retry_trig", False)
+            )
+            or (
+                goal_name in {"radius_compute", "circumference_compute", "arc_length_compute"}
+                and retry_reason
+                in {
+                    "missing_radius",
+                    "missing_arc_radius",
+                    "missing_arc_measure",
+                    "missing_arc_order",
+                    "coordinate_model_only",
+                }
+                and retry_goal is not None
+                and self.config.get(
+                    f"compute_symbolic_retry_{goal_name.removesuffix('_compute')}",
+                    True,
+                )
+            )
+            or (
+                goal_name == "arc_measure_compute"
+                and retry_goal is not None
             )
         )
         if not should_retry_compute:
@@ -471,6 +603,118 @@ class InteractiveSolverSession:
 
     def _statement_from_tokens(self, tokens: tuple[str, ...]) -> Statement | None:
         return Statement.from_tokens(tokens, self.proof.dep_graph)
+
+    def _compute_retry_goal(
+        self,
+        goal: Statement,
+        result: Any,
+    ) -> tuple[Statement | None, str]:
+        """Return the symbolic subgoal to resolve after a DDAR retry."""
+        goal_name = goal.predicate.NAME
+
+        def parse_goal(text: Any, expected: str | None = None) -> Statement | None:
+            fallback_text = str(text or "").strip()
+            if not fallback_text:
+                return None
+            fallback_goal = self._statement_from_tokens(tuple(fallback_text.split()))
+            if fallback_goal is None:
+                return None
+            if expected is not None and fallback_goal.predicate.NAME != expected:
+                return None
+            return fallback_goal
+
+        if goal_name in {"cos_compute", "sin_compute", "tan_compute"}:
+            if not self.config.get("compute_symbolic_retry_trig", True):
+                return None, "trig_retry_disabled_by_config"
+            feedback = result.debug.get("trig_target_feedback")
+            if not isinstance(feedback, dict):
+                return None, "trig_angle_fallback_missing"
+            fallback_goal = parse_goal(
+                feedback.get("angle_fallback_goal"), "angle3_compute"
+            )
+            if fallback_goal is None:
+                return None, "trig_angle_fallback_missing"
+            return fallback_goal, "trig_angle_fallback"
+
+        if goal_name == "radius_compute":
+            if not self.config.get("compute_symbolic_retry_radius", True):
+                return None, "radius_retry_disabled_by_config"
+            feedback = result.debug.get("radius_feedback")
+            if not isinstance(feedback, dict):
+                return None, "radius_length_fallback_missing"
+            for text in feedback.get("fallback_goals") or []:
+                fallback_goal = parse_goal(text, "lcompute")
+                if fallback_goal is not None:
+                    return fallback_goal, "radius_length_fallback"
+            return None, "radius_length_fallback_missing"
+
+        if goal_name == "circumference_compute":
+            if not self.config.get("compute_symbolic_retry_circumference", True):
+                return None, "circumference_retry_disabled_by_config"
+            feedback = result.debug.get("circumference_feedback")
+            radius_feedback = feedback.get("radius_feedback") if isinstance(feedback, dict) else None
+            if isinstance(radius_feedback, dict):
+                for text in radius_feedback.get("fallback_goals") or []:
+                    fallback_goal = parse_goal(text, "lcompute")
+                    if fallback_goal is not None:
+                        return fallback_goal, "circumference_radius_length_fallback"
+            if goal.args:
+                fallback_goal = self._statement_from_tokens(
+                    ("radius_compute", goal.args[0].name)
+                )
+                if fallback_goal is not None:
+                    return fallback_goal, "circumference_radius_fallback"
+            return None, "circumference_radius_fallback_missing"
+
+        if goal_name == "arc_length_compute":
+            if not self.config.get("compute_symbolic_retry_arc_length", True):
+                return None, "arc_length_retry_disabled_by_config"
+            feedback = result.debug.get("arc_length_feedback")
+            if isinstance(feedback, dict) and feedback.get("radius_status") == "missing":
+                for text in feedback.get("radius_fallback_goals") or []:
+                    fallback_goal = parse_goal(text, "lcompute")
+                    if fallback_goal is not None:
+                        return fallback_goal, "arc_length_radius_length_fallback"
+                if goal.args:
+                    fallback_goal = self._statement_from_tokens(
+                        ("radius_compute", goal.args[0].name)
+                    )
+                    if fallback_goal is not None:
+                        return fallback_goal, "arc_length_radius_fallback"
+            if isinstance(feedback, dict) and feedback.get("arc_measure_status") == "missing":
+                if len(goal.args) >= 3:
+                    a = goal.args[1]
+                    b = goal.args[-1]
+                    fallback_goal = self._statement_from_tokens(
+                        ("angle3_compute", a.name, goal.args[0].name, b.name)
+                    )
+                    if fallback_goal is not None:
+                        return fallback_goal, "arc_length_angle_fallback"
+            return None, "arc_length_dependency_fallback_missing"
+
+        if goal_name == "scompute" and result.debug.get("unsupported_reason") == "missing_radius":
+            for text in result.debug.get("fallback_goals") or []:
+                fallback_goal = parse_goal(text, "lcompute")
+                if fallback_goal is not None:
+                    return fallback_goal, "area_radius_length_fallback"
+            return None, "area_radius_fallback_missing"
+
+        if goal_name != "arc_measure_compute":
+            return goal, "original_goal"
+        if not self.config.get("compute_symbolic_retry_arc_measure", True):
+            return None, "arc_measure_retry_disabled_by_config"
+        feedback = result.debug.get("arc_measure_feedback")
+        if not isinstance(feedback, dict):
+            return None, "arc_measure_fallback_missing"
+        fallback_text = str(feedback.get("angle_fallback_goal") or "").strip()
+        if not fallback_text:
+            return None, "arc_measure_fallback_missing"
+        fallback_goal = parse_goal(fallback_text)
+        if fallback_goal is None:
+            return None, "arc_measure_fallback_parse_failed"
+        if fallback_goal.predicate.NAME != "angle3_compute":
+            return None, "arc_measure_fallback_unsupported"
+        return fallback_goal, "arc_measure_angle_fallback"
 
     def _angle_value(self, value: Any, *, ordinary: bool = False) -> Fraction | None:
         if isinstance(value, Fraction):
@@ -797,8 +1041,13 @@ class InteractiveSolverSession:
     ) -> dict[str, Any]:
         if sp is None:
             return {"success": False, "reason": "sympy_not_available"}
-        if not goal.check_numerical():
-            return {"success": False, "reason": "numerical_check_failed"}
+        numerical_ok, numerical_mode = self._goal_numerical_gate(goal)
+        if not numerical_ok:
+            return {
+                "success": False,
+                "reason": "numerical_check_failed",
+                "numerical_check_mode": numerical_mode,
+            }
         if len(goal.args) < 8:
             return {"success": False, "reason": "invalid_eqratio_goal"}
 
@@ -1050,25 +1299,80 @@ class InteractiveSolverSession:
             "missing_rhombus_relation",
             "missing_kite_diagonal",
             "unsupported_polygon_triangulation",
+            "missing_radius",
         }
         should_retry, retry_decision_reason = self._should_retry_compute_after_first_pass(
             goal, result, retryable_scompute_reasons
         )
         if should_retry:
-            ddar_timeout = int(self.config.get("compute_symbolic_retry_timeout", timeout or 30))
+            retry_goal, retry_goal_reason = self._compute_retry_goal(goal, result)
+            if retry_goal is None:
+                should_retry = False
+                retry_decision_reason = retry_goal_reason
+        if should_retry:
+            facts_before_ddar = self._geometric_fact_snapshot()
+            equations_before_ddar = self._equation_snapshot()
+            first_pass_debug = {
+                "solved": bool(result.debug.get("solved")),
+                "method": result.debug.get("method"),
+                "answer": result.debug.get("answer"),
+                "strict_validation": result.debug.get("strict_validation"),
+                "strict_validation_reason": result.debug.get("strict_validation_reason"),
+                "unsupported_reason": result.debug.get("unsupported_reason"),
+            }
+            retry_goal_text = retry_goal.to_str()
+            retry_goal_theorem_facts = 0
+            if retry_goal.predicate.NAME == "angle3_compute":
+                retry_goal_theorem_facts = self._materialize_goal_relevant_angle_theorems(
+                    retry_goal
+                )
+                if retry_goal_theorem_facts:
+                    self._write_goal_trace(
+                        "compute_retry_goal_relevant_theorem_pass",
+                        goal,
+                        retry_goal=retry_goal_text,
+                        inserted_facts=retry_goal_theorem_facts,
+                    )
+            configured_ddar_timeout = max(
+                1,
+                int(self.config.get("compute_symbolic_retry_timeout", timeout or 30)),
+            )
+            ddar_timeout = configured_ddar_timeout
+            symbolic_fallback_mode = bool(
+                getattr(self.proof.dep_graph, "symbolic_fallback_mode", False)
+            )
+            if symbolic_fallback_mode and timeout is not None:
+                ddar_timeout = min(ddar_timeout, max(1, int(timeout)))
             self._write_goal_trace(
                 "compute_retry_ddar_start",
                 goal,
                 ddar_timeout=max(1, ddar_timeout),
+                configured_ddar_timeout=configured_ddar_timeout,
+                requested_goal_timeout=timeout,
+                symbolic_fallback_mode=symbolic_fallback_mode,
                 previous_method=result.debug.get("method"),
                 previous_reason=result.debug.get("unsupported_reason"),
                 retry_decision_reason=retry_decision_reason,
+                retry_goal=retry_goal_text,
+                retry_goal_reason=retry_goal_reason,
             )
-            retry_debug = DDARN().run(
-                self.proof,
-                self.rules,
-                timeout=max(1, ddar_timeout),
-                goal_check_mode="logical_only",
+            original_proof_goals = list(self.proof.goals)
+            if retry_goal != goal:
+                self.proof.goals = [retry_goal]
+            try:
+                retry_debug = DDARN().run(
+                    self.proof,
+                    self.rules,
+                    timeout=max(1, ddar_timeout),
+                    goal_check_mode="logical_only",
+                )
+            finally:
+                self.proof.goals = original_proof_goals
+            facts_after_ddar = self._geometric_fact_snapshot()
+            equations_after_ddar = self._equation_snapshot()
+            ddar_added_facts = self._snapshot_delta(facts_before_ddar, facts_after_ddar)
+            ddar_added_equations = self._snapshot_delta(
+                equations_before_ddar, equations_after_ddar
             )
             self._write_goal_trace(
                 "compute_retry_ddar_end",
@@ -1079,10 +1383,79 @@ class InteractiveSolverSession:
                 steps=retry_debug.get("steps"),
                 runtime=retry_debug.get("runtime"),
                 rule_profile_top10=retry_debug.get("rule_profile_top10_by_match_time"),
+                added_geometry_fact_count=len(ddar_added_facts),
+                added_geometry_facts=ddar_added_facts,
+                added_equation_count=len(ddar_added_equations),
+                added_equations=ddar_added_equations,
+                retry_goal=retry_goal_text,
             )
+            fallback_retry = None
+            if retry_goal != goal:
+                self._write_goal_trace(
+                    "compute_retry_fallback_resolve_start",
+                    goal,
+                    retry_goal=retry_goal_text,
+                )
+                fallback_result = self._solve_compute_goal(retry_goal)
+                fallback_retry = {
+                    "goal": retry_goal_text,
+                    "solved": bool(fallback_result.debug.get("solved")),
+                    "method": fallback_result.debug.get("method"),
+                    "answer": fallback_result.debug.get("answer"),
+                    "strict_validation": fallback_result.debug.get("strict_validation"),
+                    "strict_validation_reason": fallback_result.debug.get(
+                        "strict_validation_reason"
+                    ),
+                    "unsupported_reason": fallback_result.debug.get("unsupported_reason"),
+                    "inserted_predicate": fallback_result.debug.get("inserted_predicate"),
+                }
+                self._write_goal_trace(
+                    "compute_retry_fallback_resolve_end",
+                    goal,
+                    retry_goal=retry_goal_text,
+                    solved=fallback_retry["solved"],
+                    method=fallback_retry["method"],
+                    answer=fallback_retry["answer"],
+                    strict_validation=fallback_retry["strict_validation"],
+                    unsupported_reason=fallback_retry["unsupported_reason"],
+                )
             self._write_goal_trace("compute_retry_resolve_start", goal)
             retried = self._solve_compute_goal(goal)
+            equations_after_retry_solve = self._equation_snapshot()
+            retry_solve_equations = self._snapshot_delta(
+                equations_after_ddar, equations_after_retry_solve
+            )
+            retry_benefit = {
+                "triggered": True,
+                "retry_decision_reason": retry_decision_reason,
+                "retry_goal": retry_goal_text,
+                "retry_goal_reason": retry_goal_reason,
+                "retry_goal_theorem_facts": retry_goal_theorem_facts,
+                "first_pass": first_pass_debug,
+                "ddar": {
+                    "timeout_seconds": max(1, ddar_timeout),
+                    "runtime_seconds": retry_debug.get("runtime"),
+                    "timed_out": bool(retry_debug.get("timed_out")),
+                    "steps": retry_debug.get("steps"),
+                    "added_geometry_fact_count": len(ddar_added_facts),
+                    "added_geometry_facts": ddar_added_facts,
+                    "added_equation_count": len(ddar_added_equations),
+                    "added_equations": ddar_added_equations,
+                },
+                "retry_solve": {
+                    "added_equation_count": len(retry_solve_equations),
+                    "added_equations": retry_solve_equations,
+                    "solved": bool(retried.debug.get("solved")),
+                    "method": retried.debug.get("method"),
+                    "answer": retried.debug.get("answer"),
+                    "strict_validation": retried.debug.get("strict_validation"),
+                    "strict_validation_reason": retried.debug.get("strict_validation_reason"),
+                    "unsupported_reason": retried.debug.get("unsupported_reason"),
+                },
+                "fallback_goal": fallback_retry,
+            }
             retried.debug["ddar_retry"] = retry_debug
+            retried.debug["ddar_retry_benefit"] = retry_benefit
             result = retried
             self._write_goal_trace(
                 "compute_retry_resolve_end",
@@ -1091,6 +1464,7 @@ class InteractiveSolverSession:
                 method=result.debug.get("method"),
                 unsupported_reason=result.debug.get("unsupported_reason"),
                 strict_validation=result.debug.get("strict_validation"),
+                retry_benefit=retry_benefit,
             )
         else:
             self._write_goal_trace(

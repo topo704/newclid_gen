@@ -131,7 +131,49 @@ class TriangleAreaRatio(Predicate):
 
     @classmethod
     def check(cls, statement: "Statement") -> bool:
-        return False
+        a, b, c, p, q, r, ratio = statement.args
+        affine = statement.with_new(
+            Area3Affine,
+            (
+                (
+                    Area3AffineTerm(a, b, c, 1),
+                    Area3AffineTerm(p, q, r, -ratio),
+                ),
+                0,
+            ),
+        )
+        return affine.check()
+
+    @classmethod
+    def add(cls, dep):
+        a, b, c, p, q, r, ratio = dep.statement.args
+        affine = dep.statement.with_new(
+            Area3Affine,
+            (
+                (
+                    Area3AffineTerm(a, b, c, 1),
+                    Area3AffineTerm(p, q, r, -ratio),
+                ),
+                0,
+            ),
+        )
+        dep.with_new(affine).add(skip_numerical_check=True)
+
+    @classmethod
+    def why(cls, statement: "Statement"):
+        a, b, c, p, q, r, ratio = statement.args
+        affine = statement.with_new(
+            Area3Affine,
+            (
+                (
+                    Area3AffineTerm(a, b, c, 1),
+                    Area3AffineTerm(p, q, r, -ratio),
+                ),
+                0,
+            ),
+        )
+        dep = affine.why()
+        return dep.with_new(statement) if dep else None
 
     @classmethod
     def to_tokens(cls, args: tuple[Any, ...]) -> tuple[str, ...]:

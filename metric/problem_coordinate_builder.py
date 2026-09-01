@@ -1343,6 +1343,12 @@ class MetricProblemCoordinateBuilder:
         added = 0
         for st in assumptions:
             proof.dep_graph.explicit_premise_statements.add(st)
+            # Coordinate optimization is already complete at this point.
+            # Populate visual hints from explicit premises only after the
+            # metric solve, so these edges affect rendering/matcher guards
+            # without becoming metric constraints or precompile inputs.
+            proof.dep_graph.ensure_visible_segments_for_explicit_constant(st)
+            proof.dep_graph.ensure_visible_segments_for_explicit_predicate(st)
             if st in proof.dep_graph.hyper_graph:
                 continue
             if st.predicate.NAME in validator.SUPPORTED:

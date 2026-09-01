@@ -18,7 +18,12 @@ from newclid.algebraic_reasoning.formula_symbols import (
     trig_symbol,
 )
 from newclid.data_generation.compute_symbol_map import symbol_name
-from newclid.data_generation.compute_types import FormulaInstance, FormulaPool, VisibleTriangle
+from newclid.data_generation.compute_types import (
+    FormulaInstance,
+    FormulaPool,
+    VisibleTriangle,
+    hydrate_formula_pool_provenance,
+)
 from newclid.dependencies.symbols import Point
 from newclid.predicates.line_relation_alias import (
     find_parallel_base_height_witnesses,
@@ -890,4 +895,5 @@ def build_cross_domain_formula_pool(dep_graph: Any) -> FormulaPool:
         _emit_right_triangle_trig(pool, dep_graph, triangle, points)
     _emit_shape_area_formulas(pool, dep_graph)
     _emit_premise_metric_formulas(pool, dep_graph)
+    hydrate_formula_pool_provenance(pool, dep_graph)
     return pool

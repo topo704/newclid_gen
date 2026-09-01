@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Collection, Mapping, Optional, Union
 
 from newclid.construction_validation import (
     build_construction_mapping,
@@ -47,6 +48,15 @@ from newclid.metric.problem_coordinate_builder import (
     MetricCoordinateBuildError,
     MetricProblemCoordinateBuilder,
 )
+from newclid.symbolic_fallback import (
+    SymbolicFallbackConfig,
+    apply_coordinate_priors,
+    ensure_lazy_topology_statement,
+    explicit_coordinate_point_names,
+    is_topology_statement,
+    load_coordinate_priors,
+    normalize_coordinate_priors,
+)
 
 
 def _runner_phase_event(event: str, **fields) -> None:
@@ -65,12 +75,82 @@ def _runner_phase_event(event: str, **fields) -> None:
     except Exception:
         return
 
+
+def _metric_candidate_model_is_trusted(
+    proof: "ProofState",
+    metric_report: object,
+) -> bool:
+    """Expose coordinate candidates only after a successful metric build."""
+
+    if not isinstance(metric_report, Mapping):
+        return False
+    selected = metric_report.get("metric_report")
+    if not isinstance(selected, Mapping) or not bool(selected.get("success")):
+        return False
+    dep_graph = proof.dep_graph
+    if bool(getattr(dep_graph, "symbolic_fallback_mode", False)):
+        return False
+    for point in dep_graph.symbols_graph.nodes_of_type(Point):
+        num = getattr(point, "num", None)
+        if num is None:
+            return False
+        try:
+            if not (math.isfinite(float(num.x)) and math.isfinite(float(num.y))):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return True
+
 if TYPE_CHECKING:
     from numpy.random import Generator
 
 
 class ConstructionError(Exception):
     pass
+
+
+class ProofBuildError(Exception):
+    def __init__(
+        self,
+        *,
+        phase: str,
+        attempts: int,
+        cause: Exception,
+        build_mode: str = "strict",
+    ) -> None:
+        self.phase = phase
+        self.attempts = attempts
+        self.cause = cause
+        self.build_mode = build_mode
+        self.last_error_type = type(cause).__name__
+        super().__init__(
+            f"{build_mode} build failed after {attempts} attempts during "
+            f"{phase}: {self.last_error_type}: {cause}"
+        )
+
+    @property
+    def recoverable_by_symbolic_fallback(self) -> bool:
+        if self.phase == "goal_numerical_check":
+            return True
+        if isinstance(
+            self.cause,
+            (
+                InvalidIntersectError,
+                InvalidReduceError,
+                PointTooCloseError,
+                PointTooFarError,
+                MetricCoordinateBuildError,
+            ),
+        ):
+            return True
+        if isinstance(self.cause, ConstructionError):
+            message = str(self.cause).lower()
+            return "failed to parse" not in message
+        return False
+
+
+def is_recoverable_build_error(error: BaseException) -> bool:
+    return isinstance(error, ProofBuildError) and error.recoverable_by_symbolic_fallback
 
 
 def _point_has_num(point: Point) -> bool:
@@ -148,7 +228,12 @@ class ProofState:
         self.fig = init_figure()
         self.defs = defs
 
-    def add_construction(self, construction: Clause):
+    def add_construction(
+        self,
+        construction: Clause,
+        *,
+        update_matcher: bool = True,
+    ) -> None:
         """Add a new clause of construction, e.g. a new excenter."""
         soft_build = bool(getattr(self.dep_graph, "soft_build_mode", False))
         adds: list[Dependency] = []
@@ -304,9 +389,15 @@ class ProofState:
             else:
                 point.rely_on = set()
 
-        self.matcher.update()
+        if update_matcher:
+            self.matcher.update()
 
-    def add_assumptions(self, assumptions: tuple[tuple[str, ...], ...]) -> None:
+    def add_assumptions(
+        self,
+        assumptions: tuple[tuple[str, ...], ...],
+        *,
+        update_matcher: bool = True,
+    ) -> None:
         """Parse assumptions as statements and add them as premises."""
         soft_build = bool(getattr(self.dep_graph, "soft_build_mode", False))
         for tokens in assumptions:
@@ -317,6 +408,7 @@ class ProofState:
                 )
             self.dep_graph.explicit_premise_statements.add(statement)
             self.dep_graph.ensure_visible_segments_for_explicit_constant(statement)
+            self.dep_graph.ensure_visible_segments_for_explicit_predicate(statement)
             if not soft_build and not statement.check_numerical():
                 raise ConstructionError(
                     f"Assumption numerical check failed: {statement.to_str()}"
@@ -324,7 +416,8 @@ class ProofState:
             Dependency.mk(statement, IN_PREMISES, ()).add(
                 skip_numerical_check=soft_build
             )
-        self.matcher.update()
+        if update_matcher:
+            self.matcher.update()
 
     @classmethod
     def build_problemJGEX(
@@ -338,10 +431,14 @@ class ProofState:
         visible_segments: Optional[Collection[tuple[str, str]]] = None,
         *,
         rng: "Generator",
+        allow_metric_candidate_acceleration: bool = False,
     ) -> ProofState:
         """Build a problem into a Proof state object."""
 
-        err = ConstructionError(f"Construction failed {max_attempts} times")
+        err: Exception = ConstructionError(
+            f"Construction failed {max_attempts} times"
+        )
+        last_phase = "initialization"
         _runner_phase_event(
             "proof_build_problem_start",
             max_attempts=max_attempts,
@@ -353,24 +450,21 @@ class ProofState:
             ),
         )
         for attempt_index in range(1, max_attempts + 1):
+            metric_report: object | None = None
             # Search for coordinates that checks premises conditions numerically.
             try:
+                phase = "proof_state_initialization"
                 attempt_started = time.perf_counter()
                 _runner_phase_event("proof_attempt_start", attempt=attempt_index)
                 proof = ProofState(rng=rng, defs=defsJGEX)
                 proof.dep_graph.use_visual_segments = use_visual_segments
                 if visible_segments:
                     proof.dep_graph.add_visible_segments(visible_segments)
-                if (
-                    metric_builder_config is not None
-                    and (
-                        metric_builder_config.enabled
-                        or metric_builder_config.soft_build
-                    )
-                ):
+                if metric_builder_config is not None and metric_builder_config.enabled:
                     proof.dep_graph.soft_build_mode = bool(
                         metric_builder_config.soft_build
                     )
+                phase = "construction"
                 constructions_started = time.perf_counter()
                 _runner_phase_event(
                     "proof_add_constructions_start",
@@ -389,6 +483,7 @@ class ProofState:
                     metric_builder_config is not None
                     and metric_builder_config.enabled
                 ):
+                    phase = "metric_coordinate"
                     metric_builder = MetricProblemCoordinateBuilder(
                         metric_builder_config
                     )
@@ -399,11 +494,6 @@ class ProofState:
                         assumption_count=len(problemJGEX.assumptions),
                     )
                     metric_report = metric_builder.solve_and_update(proof, problemJGEX)
-                    # Numeric relations are matcher accelerators only after a
-                    # strict metric solve and post-solve validation succeed.
-                    proof.dep_graph.metric_candidate_acceleration_enabled = bool(
-                        metric_report.get("metric_report", {}).get("success", False)
-                    )
                     _runner_phase_event(
                         "proof_metric_solve_update_end",
                         attempt=attempt_index,
@@ -412,6 +502,7 @@ class ProofState:
                     )
                     proof.dep_graph.soft_build_mode = False
                 else:
+                    phase = "assumptions"
                     assumptions_started = time.perf_counter()
                     _runner_phase_event(
                         "proof_add_assumptions_start",
@@ -426,6 +517,7 @@ class ProofState:
                         dep_graph_size=len(proof.dep_graph.hyper_graph),
                     )
                 if problem_path:
+                    phase = "matcher_update"
                     proof.problem_path = problem_path
                     matcher_started = time.perf_counter()
                     _runner_phase_event("proof_matcher_update_start", attempt=attempt_index)
@@ -447,6 +539,7 @@ class ProofState:
                 MetricCoordinateBuildError,
             ) as e:
                 err = e
+                last_phase = phase
                 _runner_phase_event(
                     "proof_attempt_error",
                     attempt=attempt_index,
@@ -456,9 +549,28 @@ class ProofState:
                 continue
 
             if not problemJGEX.goals:
+                metric_candidates_trusted = False
+                if (
+                    allow_metric_candidate_acceleration
+                    and metric_builder_config is not None
+                    and metric_builder_config.enabled
+                ):
+                    metric_candidates_trusted = _metric_candidate_model_is_trusted(
+                        proof,
+                        metric_report,
+                    )
+                proof.dep_graph.metric_candidate_acceleration_enabled = (
+                    metric_candidates_trusted
+                )
+                _runner_phase_event(
+                    "metric_candidate_validation_end",
+                    enabled=metric_candidates_trusted,
+                    construction_only=True,
+                )
                 break
 
             all_check = True
+            last_phase = "goal_numerical_check"
             proof.goals = [
                 notNone(Statement.from_tokens(goal, proof.dep_graph))
                 for goal in problemJGEX.goals
@@ -466,13 +578,25 @@ class ProofState:
             for goal in proof.goals:
                 if not goal.check_numerical():
                     all_check = False
+                    err = ConstructionError(
+                        f"Goal numerical check failed: {goal.to_str()}"
+                    )
                     break
             if all_check:
+                # A fully built and numerically validated metric model is the
+                # only mode in which DDAR may use coordinate candidates as an
+                # optional matching accelerator. Symbolic fallback builds keep
+                # this flag false.
+                proof.dep_graph.metric_candidate_acceleration_enabled = True
                 break
 
         else:
             _runner_phase_event("proof_build_problem_error", error=repr(err))
-            raise Exception(f"Build failed too many times, last error: {repr(err)}")
+            raise ProofBuildError(
+                phase=last_phase,
+                attempts=max_attempts,
+                cause=err,
+            ) from err
 
         _runner_phase_event(
             "proof_build_problem_end",
@@ -480,6 +604,137 @@ class ProofState:
             dep_graph_size=len(proof.dep_graph.hyper_graph),
         )
         return proof
+
+    @classmethod
+    def build_problemJGEX_fallback(
+        cls,
+        problemJGEX: ProblemJGEX,
+        defsJGEX: dict[str, DefinitionJGEX],
+        problem_path: Optional[Path],
+        max_attempts: int,
+        fallback_config: SymbolicFallbackConfig,
+        use_visual_segments: bool = True,
+        visible_segments: Optional[Collection[tuple[str, str]]] = None,
+        *,
+        rng: "Generator",
+    ) -> ProofState:
+        """Build a fresh symbolic proof state without metric optimization.
+
+        Explicit assumptions remain axioms. Coordinates are used later only for
+        lazy topology premises that are absent from the dependency graph.
+        """
+
+        err: Exception = ConstructionError(
+            f"Symbolic fallback construction failed {max_attempts} times"
+        )
+        last_phase = "initialization"
+        explicit_names = explicit_coordinate_point_names(problemJGEX)
+        priors = load_coordinate_priors(
+            fallback_config.prior_json,
+            problemJGEX.name,
+        )
+        priors.update(normalize_coordinate_priors(fallback_config.point_coords))
+        _runner_phase_event(
+            "proof_fallback_build_start",
+            max_attempts=max_attempts,
+            construction_count=len(problemJGEX.constructions),
+            assumption_count=len(problemJGEX.assumptions),
+            prior_count=len(priors),
+        )
+
+        for attempt_index in range(1, max_attempts + 1):
+            try:
+                last_phase = "proof_state_initialization"
+                proof = ProofState(rng=rng, defs=defsJGEX)
+                dep_graph = proof.dep_graph
+                dep_graph.symbolic_fallback_mode = True
+                dep_graph.metric_candidate_acceleration_enabled = False
+                dep_graph.symbolic_fallback_topology_tolerance = float(
+                    fallback_config.topology_tolerance
+                )
+                dep_graph.soft_build_mode = True
+                dep_graph.use_visual_segments = use_visual_segments
+                if visible_segments:
+                    dep_graph.add_visible_segments(visible_segments)
+
+                last_phase = "construction"
+                for construction in problemJGEX.constructions:
+                    proof.add_construction(
+                        construction,
+                        update_matcher=False,
+                    )
+
+                last_phase = "coordinate_prior"
+                prior_report = apply_coordinate_priors(
+                    proof,
+                    priors,
+                    explicit_point_names=explicit_names,
+                )
+                dep_graph.symbolic_fallback_prior_report = prior_report.to_dict()
+
+                last_phase = "assumptions"
+                proof.add_assumptions(
+                    problemJGEX.assumptions,
+                    update_matcher=False,
+                )
+                dep_graph.soft_build_mode = False
+
+                last_phase = "goals"
+                goals: list[Statement] = []
+                for goal_tokens in problemJGEX.goals:
+                    goal = Statement.from_tokens(goal_tokens, dep_graph)
+                    if goal is None:
+                        raise ConstructionError(
+                            f"Failed to parse goal: {' '.join(goal_tokens)}"
+                        )
+                    goals.append(goal)
+                proof.goals = goals
+
+                last_phase = "matcher_update"
+                if problem_path:
+                    proof.problem_path = problem_path
+                    proof.runtime_cache = runtime_cache_path(problem_path)
+                proof.matcher.update(proof.runtime_cache)
+                proof.symbolic_fallback_report = {
+                    "build_mode": "symbolic_fallback",
+                    "attempts_used": attempt_index,
+                    "coordinate_prior": prior_report.to_dict(),
+                    "dep_graph_size": len(dep_graph.hyper_graph),
+                }
+                _runner_phase_event(
+                    "proof_fallback_build_end",
+                    attempts_used=attempt_index,
+                    dep_graph_size=len(dep_graph.hyper_graph),
+                    prior_applied_count=prior_report.applied_count,
+                )
+                return proof
+            except (
+                InvalidIntersectError,
+                InvalidReduceError,
+                ConstructionError,
+                PointTooCloseError,
+                PointTooFarError,
+                ValueError,
+            ) as exc:
+                err = exc
+                _runner_phase_event(
+                    "proof_fallback_attempt_error",
+                    attempt=attempt_index,
+                    phase=last_phase,
+                    error=repr(exc),
+                )
+
+        _runner_phase_event(
+            "proof_fallback_build_error",
+            phase=last_phase,
+            error=repr(err),
+        )
+        raise ProofBuildError(
+            phase=last_phase,
+            attempts=max_attempts,
+            cause=err,
+            build_mode="symbolic_fallback",
+        ) from err
 
     @classmethod
     def build_predicates(
@@ -542,7 +797,16 @@ class ProofState:
         """
         if dep.statement in dep.statement.dep_graph.hyper_graph:
             return False
-        dep.add()
+        symbolic_fallback_mode = bool(
+            getattr(self.dep_graph, "symbolic_fallback_mode", False)
+        )
+        if symbolic_fallback_mode and is_topology_statement(dep.statement):
+            return ensure_lazy_topology_statement(
+                dep.statement,
+                reason=dep.reason,
+                why=dep.why,
+            )
+        dep.add(skip_numerical_check=symbolic_fallback_mode)
         return True
 
     def _angle3_compute_has_explicit_value_source(self, goal: Statement) -> bool:

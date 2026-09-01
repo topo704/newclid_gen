@@ -9,7 +9,12 @@ from typing import Any, Iterable
 from newclid.algebraic_reasoning.equation_record import equation_fingerprint
 from newclid.algebraic_reasoning.formula_symbols import length_symbol
 from newclid.data_generation.compute_symbol_map import symbol_name
-from newclid.data_generation.compute_types import FormulaInstance, FormulaPool, RelativeFact
+from newclid.data_generation.compute_types import (
+    FormulaInstance,
+    FormulaPool,
+    RelativeFact,
+    hydrate_formula_pool_provenance,
+)
 from newclid.dependencies.symbols import Point
 from newclid.predicates.collinearity import _collinear_between
 from newclid.predicates.line_relation_alias import (
@@ -703,6 +708,10 @@ def build_length_formula_pool(dep_graph: Any) -> FormulaPool:
                 },
             )
         )
+    # All formula builders above retain only textual source statements for
+    # compatibility.  Hydrate their DDAR ancestry in one pass before the pool
+    # is handed to closure/candidate planning.
+    hydrate_formula_pool_provenance(pool, dep_graph)
     return pool
 
 
