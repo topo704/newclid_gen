@@ -6,6 +6,7 @@ from newclid.dependencies.symbols import Point
 from newclid.numerical import close_enough
 from newclid.numerical.check import same_clock
 from newclid.numerical.draw_figure import draw_segment
+from newclid.predicates.affine_metric import Area3Affine, Area3AffineTerm
 from newclid.predicates.predicate import Predicate
 from newclid.predicates.triangles_similar import two_triangles
 
@@ -13,6 +14,21 @@ from newclid.predicates.triangles_similar import two_triangles
 if TYPE_CHECKING:
     from newclid.dependencies.dependency_graph import DependencyGraph
     from newclid.statement import Statement
+
+
+def _add_equal_area_affine(dep) -> None:
+    a, b, c, p, q, r = dep.statement.args
+    affine = dep.statement.with_new(
+        Area3Affine,
+        (
+            (
+                Area3AffineTerm(a, b, c, 1),
+                Area3AffineTerm(p, q, r, -1),
+            ),
+            0,
+        ),
+    )
+    dep.with_new(affine).add(skip_numerical_check=True)
 
 
 class ContriClock(Predicate):
@@ -48,6 +64,10 @@ class ContriClock(Predicate):
             and close_enough(b.num.distance(c.num), q.num.distance(r.num))
             and same_clock(a.num, b.num, c.num, p.num, q.num, r.num)
         )
+
+    @classmethod
+    def add(cls, dep) -> None:
+        _add_equal_area_affine(dep)
 
     @classmethod
     def to_tokens(cls, args: tuple[Any, ...]) -> tuple[str, ...]:
@@ -109,6 +129,10 @@ class ContriReflect(Predicate):
             and close_enough(b.num.distance(c.num), q.num.distance(r.num))
             and same_clock(a.num, b.num, c.num, p.num, r.num, q.num)
         )
+
+    @classmethod
+    def add(cls, dep) -> None:
+        _add_equal_area_affine(dep)
 
     @classmethod
     def to_tokens(cls, args: tuple[Any, ...]) -> tuple[str, ...]:

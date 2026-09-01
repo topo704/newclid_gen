@@ -129,6 +129,10 @@ class Area3System:
             return Area3QueryResult(None, tuple())
         return Area3QueryResult(value, result.dependencies)
 
+    def solve_expr(self, expr) -> Area3QueryResult:
+        """Return a fully determined value for a triangle-area affine query."""
+        return self._solve_direct_expr(expr)
+
     def _seg_symbol(self, a: "Point", b: "Point"):
         if sp is None:
             raise RuntimeError("sympy is required for Area3System")

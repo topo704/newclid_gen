@@ -1,28 +1,50 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import math
 import os
+import re
 import sys
 import time
 import traceback
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-NEWCLID_ROOT = ROOT / "newclid"
+NEWCLID_ROOT = Path(__file__).resolve().parents[1]
+ROOT = NEWCLID_ROOT.parent
 DEFAULT_RULES = NEWCLID_ROOT / "default_configs" / "unabridged_rules.txt"
 
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-from newclid.data_generation.visual_hints import (  # noqa: E402
-    VisualHints,
-    load_visible_segments,
-    load_visual_hints,
-)
+def ensure_local_newclid_package() -> None:
+    current = sys.modules.get("newclid")
+    current_file = getattr(current, "__file__", None)
+    if current_file:
+        current_root = Path(current_file).resolve().parent
+        if current_root != NEWCLID_ROOT:
+            raise RuntimeError(
+                "A different newclid checkout is already imported: "
+                f"{current_file}"
+            )
+        return
+
+    spec = importlib.util.spec_from_file_location(
+        "newclid",
+        NEWCLID_ROOT / "__init__.py",
+        submodule_search_locations=[str(NEWCLID_ROOT)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load local newclid package from {NEWCLID_ROOT}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["newclid"] = module
+    spec.loader.exec_module(module)
+
+
+ensure_local_newclid_package()
 
 
 class PhaseLogger:
@@ -78,9 +100,10 @@ class _PhaseTimer:
 
 
 def configure_import_path() -> None:
-    root_str = str(ROOT)
+    root_str = str(NEWCLID_ROOT.parent)
     if root_str not in sys.path:
         sys.path.insert(0, root_str)
+    ensure_local_newclid_package()
 
 
 def configure_numeric_env() -> None:
@@ -91,6 +114,7 @@ def configure_numeric_env() -> None:
     os.environ.setdefault("GENESISGEO_DDARN_TRACE", "1")
     os.environ.setdefault("GENESISGEO_SOLVE_GOAL_TRACE", "1")
     os.environ["GENESISGEO_NUMERIC_WRITEBACK"] = "1"
+    os.environ.setdefault("GENESISGEO_NUMERIC_FACT_WRITEBACK", "0")
     os.environ["GENESISGEO_NUMERIC_SYMBOLIC_FEEDBACK"] = "0"
 
 
@@ -117,6 +141,9 @@ def precompile_report_to_dict(report: Any) -> dict[str, Any] | None:
         "assumption_promotions": list(report.assumption_promotions),
         "full_shape_lowerings": list(report.full_shape_lowerings),
         "skeleton_ncoll_lowerings": list(report.skeleton_ncoll_lowerings),
+        "skeleton_cycle_diagnostics": list(
+            getattr(report, "skeleton_cycle_diagnostics", ())
+        ),
         "metric_predicate_lowerings": list(report.metric_predicate_lowerings),
         "metric_predicate_unresolved": list(report.metric_predicate_unresolved),
         "single_vertex_angle_expansions": list(report.single_vertex_angle_expansions),
@@ -155,6 +182,211 @@ def first_goal_text_from_problem(problem: Any | None) -> str | None:
     if not first_goal:
         return None
     return " ".join(str(token) for token in first_goal)
+
+
+class VisualHints(NamedTuple):
+    segments: list[tuple[str, str]]
+    point_coords: dict[str, tuple[float, float]]
+    problem_name: str | None
+
+
+def _clean_visual_point_name(value: Any) -> str:
+    return str(value).strip().split("@", 1)[0]
+
+
+def _canonical_visual_segment(
+    first: Any,
+    second: Any,
+) -> tuple[str, str] | None:
+    left = _clean_visual_point_name(first)
+    right = _clean_visual_point_name(second)
+    if not left or not right or left.casefold() == right.casefold():
+        return None
+    return tuple(
+        sorted((left, right), key=lambda name: (name.casefold(), name))
+    )
+
+
+def _dsl_predicate_visible_segments(
+    problem: Any,
+    *,
+    precompile_safe_only: bool = False,
+) -> list[tuple[str, str]]:
+    """Extract visible edges implied by explicit DSL predicates.
+
+    The interactive builder requests ``precompile_safe_only=True`` because
+    visual cycles can influence symbolic angle expansion and skeleton
+    diagnostics during precompilation.  The complete bridge is applied to the
+    dependency graph after metric coordinates have been solved.
+    """
+
+    from newclid.dependencies.visible_segment_bridge import (
+        EXPLICIT_VISIBLE_SEGMENT_PREDICATES,
+        PRECOMPILE_VISIBLE_SEGMENT_PREDICATES,
+        visible_segments_for_predicate,
+    )
+
+    allowed_predicates = (
+        PRECOMPILE_VISIBLE_SEGMENT_PREDICATES
+        if precompile_safe_only
+        else EXPLICIT_VISIBLE_SEGMENT_PREDICATES
+    )
+
+    segments: list[tuple[str, str]] = []
+    for tokens in getattr(problem, "assumptions", ()):
+        if not tokens:
+            continue
+        predicate = str(tokens[0]).casefold()
+        if predicate not in allowed_predicates:
+            continue
+        points = tuple(_clean_visual_point_name(token) for token in tokens[1:])
+        candidates: Iterable[tuple[Any, Any]] = visible_segments_for_predicate(
+            predicate,
+            points,
+        )
+        for first, second in candidates:
+            segment = _canonical_visual_segment(first, second)
+            if segment is not None:
+                segments.append(segment)
+    return segments
+
+
+def _merge_visual_segments(
+    base_segments: Iterable[tuple[str, str]],
+    derived_segments: Iterable[tuple[str, str]],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Merge raw visual hints with DSL-derived edges, preserving provenance."""
+
+    merged: list[tuple[str, str]] = []
+    derived_added: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_segment, is_derived in (
+        *((segment, False) for segment in base_segments),
+        *((segment, True) for segment in derived_segments),
+    ):
+        if len(raw_segment) < 2:
+            continue
+        segment = _canonical_visual_segment(raw_segment[0], raw_segment[1])
+        if segment is None or segment in seen:
+            continue
+        seen.add(segment)
+        merged.append(segment)
+        if is_derived:
+            derived_added.append(segment)
+    return merged, derived_added
+
+
+class InteractiveBuildOutcome(NamedTuple):
+    solver: Any
+    problem: Any
+    compiled_problem: Any
+    precompile_report: Any
+    report: dict[str, Any]
+
+
+def _segment_from_instance(instance: Any) -> tuple[str, str] | None:
+    if isinstance(instance, str):
+        text = instance.strip()
+        if not text:
+            return None
+        for sep in ("-", "_", ",", " "):
+            if sep in text:
+                parts = [p.strip() for p in text.split(sep) if p.strip()]
+                if len(parts) == 2:
+                    return parts[0], parts[1]
+        letters = [ch for ch in text if ch.isalpha()]
+        if len(letters) == 2:
+            return letters[0], letters[1]
+        return None
+    if isinstance(instance, (list, tuple)) and len(instance) == 2:
+        return str(instance[0]), str(instance[1])
+    return None
+
+
+def _xy_from_instance(instance: Any) -> tuple[float, float] | None:
+    try:
+        if isinstance(instance, dict):
+            if "x" in instance and "y" in instance:
+                return float(instance["x"]), float(instance["y"])
+            if "coord" in instance:
+                return _xy_from_instance(instance["coord"])
+            if "coords" in instance:
+                return _xy_from_instance(instance["coords"])
+            if "position" in instance:
+                return _xy_from_instance(instance["position"])
+        elif isinstance(instance, (list, tuple)) and len(instance) >= 2:
+            return float(instance[0]), float(instance[1])
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _point_coord_from_instance(instance: Any) -> tuple[str, tuple[float, float]] | None:
+    if isinstance(instance, dict):
+        raw_name = (
+            instance.get("name")
+            or instance.get("label")
+            or instance.get("point")
+            or instance.get("id")
+        )
+        xy = _xy_from_instance(instance)
+        if raw_name is not None and xy is not None:
+            return str(raw_name), xy
+    elif isinstance(instance, (list, tuple)) and len(instance) >= 3:
+        try:
+            return str(instance[0]), (float(instance[1]), float(instance[2]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def load_visual_hints(path: Path | None) -> VisualHints:
+    if path is None:
+        return VisualHints([], {}, None)
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    problem_name = None
+    if isinstance(payload, dict):
+        raw_problem_name = payload.get("problem") or payload.get("problem_name")
+        if raw_problem_name is not None:
+            problem_name = str(raw_problem_name).strip() or None
+    # The rendering contract deliberately accepts only the two top-level
+    # visual fields.  Nested audit/debug fields can contain auxiliary points
+    # and raw segments which must never become visible geometry.
+    raw_instances = payload.get("line_instances", []) if isinstance(payload, dict) else []
+    raw_point_coords = payload.get("point_coords", {}) if isinstance(payload, dict) else {}
+    point_coords: dict[str, tuple[float, float]] = {}
+
+    def add_point_coord(name: str, xy: tuple[float, float]) -> None:
+        clean_name = name.split("@", 1)[0]
+        if clean_name:
+            point_coords[clean_name] = xy
+
+    if isinstance(raw_point_coords, dict):
+        for name, xy_like in raw_point_coords.items():
+            xy = _xy_from_instance(xy_like)
+            if xy is not None:
+                add_point_coord(str(name), xy)
+    elif isinstance(raw_point_coords, list):
+        for instance in raw_point_coords:
+            parsed = _point_coord_from_instance(instance)
+            if parsed is not None:
+                add_point_coord(*parsed)
+    segments: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for instance in raw_instances:
+        segment = _segment_from_instance(instance)
+        if segment is None:
+            continue
+        key = tuple(sorted(segment, key=lambda name: (name.lower(), name)))
+        if key in seen:
+            continue
+        seen.add(key)
+        segments.append(segment)
+    return VisualHints(segments, point_coords, problem_name)
+
+
+def load_visible_segments(path: Path | None) -> list[tuple[str, str]]:
+    return load_visual_hints(path).segments
 
 
 def short_error(exc: BaseException) -> str:
@@ -421,10 +653,58 @@ def build_round_record(
     }
 
 
+def attach_build_report(
+    record: dict[str, Any],
+    build_report: dict[str, Any] | None,
+) -> None:
+    if not build_report:
+        return
+    report = make_jsonable(build_report)
+    record["build_report"] = report
+    record["build_mode"] = report.get("selected_build_mode")
+    for key in (
+        "selected_build_mode",
+        "strict_build_success",
+        "strict_build_elapsed_time",
+        "strict_error_type",
+        "strict_error_phase",
+        "strict_error_recoverable",
+        "fallback_enabled",
+        "fallback_attempted",
+        "fallback_build_success",
+        "fallback_build_elapsed_time",
+        "fallback_error_type",
+        "fallback_error_phase",
+        "symbolic_fallback_report",
+        "forced_symbolic_fallback",
+    ):
+        record[key] = report.get(key)
+
+    solved = record.get("status") == "solved"
+    selected_mode = report.get("selected_build_mode")
+    record["strict_solve_success"] = bool(solved and selected_mode == "strict")
+    record["fallback_solve_success"] = bool(
+        solved and selected_mode == "symbolic_fallback"
+    )
+    if record["strict_solve_success"]:
+        record["final_status"] = "strict_solved"
+    elif record["fallback_solve_success"]:
+        record["final_status"] = "fallback_solved"
+    elif report.get("fallback_build_success"):
+        record["final_status"] = "fallback_built_but_unsolved"
+    elif report.get("fallback_attempted"):
+        record["final_status"] = "fallback_build_failed"
+    elif report.get("strict_build_success"):
+        record["final_status"] = "strict_built_but_unsolved"
+    else:
+        record["final_status"] = "strict_build_failed"
+
+
 def build_solver_for_first_line(
     *,
     raw_line: str,
     line_no: int,
+    problem_name: str | None,
     seed: int,
     rules_path: Path,
     result_root: Path,
@@ -432,63 +712,246 @@ def build_solver_for_first_line(
     use_visual_segments: bool,
     visible_segments: list[tuple[str, str]],
     visual_point_coords: dict[str, tuple[float, float]],
+    symbolic_fallback_on_build_failure: bool,
+    force_symbolic_fallback_build: bool,
+    symbolic_fallback_topology_tolerance: float,
     phase_logger: PhaseLogger | None = None,
-):
+) -> InteractiveBuildOutcome:
     logger = phase_logger or PhaseLogger(None)
     with logger.timed("build_imports", input_line_no=line_no):
         from newclid.api import GeometricSolverBuilder
         from newclid.formulations.problem import ProblemJGEX
+        from newclid.proof import ProofBuildError
+        from newclid.symbolic_fallback import fallback_debug_report
 
     with logger.timed("build_parse_problem", input_line_no=line_no):
-        problem = ProblemJGEX.from_text(f"interactive_line_{line_no}\n{raw_line}")
+        parsed_name = problem_name or f"interactive_line_{line_no}"
+        problem = ProblemJGEX.from_text(f"{parsed_name}\n{raw_line}")
 
-    output_dir = result_root / f"interactive_line_{line_no}"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    with logger.timed(
-        "build_builder_setup",
+    dsl_derived_segments = _dsl_predicate_visible_segments(
+        problem,
+        precompile_safe_only=True,
+    )
+    effective_visible_segments, dsl_segments_added = _merge_visual_segments(
+        visible_segments,
+        dsl_derived_segments,
+    )
+    logger.event(
+        "visual_segments_repaired",
         input_line_no=line_no,
-        visible_segment_count=len(visible_segments),
-        visual_point_coord_count=len(visual_point_coords),
-        metric_max_attempts=metric_config["max_attempts"],
-        joint_optimize_all_constraints=metric_config["joint_optimize_all_constraints"],
-        continuation_build=metric_config["continuation_build"],
-    ):
-        builder = (
-            GeometricSolverBuilder(seed=seed)
-            .load_problem(problem)
-            .load_rules_from_file(rules_path)
-            .with_problem_precompiler(enabled=True)
-            .with_problem_path(output_dir)
-            .with_visual_segments(
-                enabled=use_visual_segments,
-                segments=visible_segments,
-                point_coords=visual_point_coords,
+        raw_segment_count=len(visible_segments),
+        dsl_candidate_segment_count=len(dsl_derived_segments),
+        dsl_added_segment_count=len(dsl_segments_added),
+        dsl_added_segments=dsl_segments_added,
+        effective_segment_count=len(effective_visible_segments),
+    )
+
+    def configured_builder(*, build_mode: str, output_dir: Path):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with logger.timed(
+            "build_builder_setup",
+            input_line_no=line_no,
+            build_mode=build_mode,
+            visible_segment_count=len(effective_visible_segments),
+            visual_point_coord_count=len(visual_point_coords),
+            metric_max_attempts=metric_config["max_attempts"],
+            joint_optimize_all_constraints=metric_config["joint_optimize_all_constraints"],
+            continuation_build=metric_config["continuation_build"],
+        ):
+            builder = (
+                GeometricSolverBuilder(seed=seed)
+                .load_problem(problem)
+                .load_rules_from_file(rules_path)
+                .with_problem_precompiler(enabled=True)
+                .with_problem_path(output_dir)
+                .with_visual_segments(
+                    enabled=use_visual_segments,
+                    segments=effective_visible_segments,
+                    point_coords=visual_point_coords,
+                )
+                .with_metric_coordinate_solver(
+                    enabled=True,
+                    debug=metric_config["debug"],
+                    max_attempts=metric_config["max_attempts"],
+                    prior_json=(
+                        str(metric_config["prior_json"])
+                        if metric_config["prior_json"]
+                        else None
+                    ),
+                    delay_numeric_constants=metric_config["delay_numeric_constants"],
+                    soft_build=metric_config["soft_build"],
+                    joint_optimize_all_constraints=metric_config["joint_optimize_all_constraints"],
+                    use_prior_as_init_only=metric_config["use_prior_as_init_only"],
+                    crowd_weight=metric_config["crowd_weight"],
+                    crowd_min_separation=metric_config["crowd_min_separation"],
+                    structural_weight=metric_config["structural_weight"],
+                    metric_weight=metric_config["metric_weight"],
+                    angle_weight=metric_config["angle_weight"],
+                    success_total_loss_tol=metric_config["success_total_loss_tol"],
+                    trig_lowering=metric_config["trig_lowering"],
+                    continuation_build=metric_config["continuation_build"],
+                    continuation_metric_scale=metric_config["continuation_metric_scale"],
+                    continuation_angle_scale=metric_config["continuation_angle_scale"],
+                    carrier_parameterization=metric_config["carrier_parameterization"],
+                )
             )
-            .with_metric_coordinate_solver(
-                enabled=True,
-                debug=metric_config["debug"],
-                max_attempts=metric_config["max_attempts"],
-                prior_json=str(metric_config["prior_json"]) if metric_config["prior_json"] else None,
-                delay_numeric_constants=metric_config["delay_numeric_constants"],
-                soft_build=metric_config["soft_build"],
-                joint_optimize_all_constraints=metric_config["joint_optimize_all_constraints"],
-                use_prior_as_init_only=metric_config["use_prior_as_init_only"],
-                crowd_weight=metric_config["crowd_weight"],
-                crowd_min_separation=metric_config["crowd_min_separation"],
-                structural_weight=metric_config["structural_weight"],
-                metric_weight=metric_config["metric_weight"],
-                angle_weight=metric_config["angle_weight"],
-                success_total_loss_tol=metric_config["success_total_loss_tol"],
-                trig_lowering=metric_config["trig_lowering"],
-                continuation_build=metric_config["continuation_build"],
-                continuation_metric_scale=metric_config["continuation_metric_scale"],
-                continuation_angle_scale=metric_config["continuation_angle_scale"],
-                carrier_parameterization=metric_config["carrier_parameterization"],
+            if build_mode == "symbolic_fallback":
+                builder.with_symbolic_fallback_build(
+                    enabled=True,
+                    prior_json=(
+                        str(metric_config["prior_json"])
+                        if metric_config["prior_json"]
+                        else None
+                    ),
+                    point_coords=visual_point_coords,
+                    topology_tolerance=symbolic_fallback_topology_tolerance,
+                )
+            return builder
+
+    report: dict[str, Any] = {
+        "problem_name": problem.name,
+        "selected_build_mode": None,
+        "strict_build_success": False,
+        "strict_build_elapsed_time": None,
+        "strict_error_type": None,
+        "strict_error_phase": None,
+        "strict_error_recoverable": False,
+        "fallback_enabled": symbolic_fallback_on_build_failure,
+        "fallback_attempted": False,
+        "fallback_build_success": False,
+        "fallback_build_elapsed_time": None,
+        "fallback_error_type": None,
+        "fallback_error_phase": None,
+        "symbolic_fallback_report": None,
+        "forced_symbolic_fallback": force_symbolic_fallback_build,
+    }
+
+    if force_symbolic_fallback_build:
+        report["fallback_enabled"] = True
+        report["fallback_attempted"] = True
+        fallback_output_dir = (
+            result_root / "_symbolic_fallback" / f"interactive_line_{line_no}"
+        )
+        fallback_builder = configured_builder(
+            build_mode="symbolic_fallback",
+            output_dir=fallback_output_dir,
+        )
+        fallback_started = time.perf_counter()
+        try:
+            with logger.timed(
+                "build_builder_build",
+                input_line_no=line_no,
+                build_mode="symbolic_fallback",
+                forced=True,
+            ):
+                solver = fallback_builder.build(
+                    max_attempts=metric_config["max_attempts"]
+                )
+            report["fallback_build_success"] = True
+            report["selected_build_mode"] = "symbolic_fallback"
+            report["symbolic_fallback_report"] = fallback_debug_report(
+                solver.proof.dep_graph
             )
+        except ProofBuildError as fallback_error:
+            report["fallback_error_type"] = fallback_error.last_error_type
+            report["fallback_error_phase"] = fallback_error.phase
+            setattr(fallback_error, "interactive_build_report", report)
+            raise
+        finally:
+            report["fallback_build_elapsed_time"] = (
+                time.perf_counter() - fallback_started
+            )
+        precompile_report = fallback_builder.last_precompile_report
+        logger.event(
+            "build_precompile_report",
+            input_line_no=line_no,
+            skeleton_ncoll_lowering_count=(
+                len(precompile_report.skeleton_ncoll_lowerings)
+                if precompile_report is not None
+                else None
+            ),
+            metric_predicate_lowering_count=(
+                len(precompile_report.metric_predicate_lowerings)
+                if precompile_report is not None
+                else None
+            ),
+        )
+        return InteractiveBuildOutcome(
+            solver=solver,
+            problem=problem,
+            compiled_problem=fallback_builder.last_compiled_problem,
+            precompile_report=fallback_builder.last_precompile_report,
+            report=report,
         )
 
-    with logger.timed("build_builder_build", input_line_no=line_no):
-        solver = builder.build(max_attempts=metric_config["max_attempts"])
+    output_dir = result_root / f"interactive_line_{line_no}"
+    strict_builder = configured_builder(build_mode="strict", output_dir=output_dir)
+    strict_started = time.perf_counter()
+    try:
+        with logger.timed(
+            "build_builder_build",
+            input_line_no=line_no,
+            build_mode="strict",
+        ):
+            solver = strict_builder.build(max_attempts=metric_config["max_attempts"])
+        report["strict_build_elapsed_time"] = time.perf_counter() - strict_started
+        report["strict_build_success"] = True
+        report["selected_build_mode"] = "strict"
+        builder = strict_builder
+    except ProofBuildError as strict_error:
+        report["strict_build_elapsed_time"] = time.perf_counter() - strict_started
+        report["strict_error_type"] = strict_error.last_error_type
+        report["strict_error_phase"] = strict_error.phase
+        report["strict_error_recoverable"] = bool(
+            strict_error.recoverable_by_symbolic_fallback
+        )
+        logger.event(
+            "build_strict_error",
+            input_line_no=line_no,
+            error_type=strict_error.last_error_type,
+            error_phase=strict_error.phase,
+            recoverable=report["strict_error_recoverable"],
+        )
+        if not (
+            symbolic_fallback_on_build_failure
+            and strict_error.recoverable_by_symbolic_fallback
+        ):
+            setattr(strict_error, "interactive_build_report", report)
+            raise
+
+        report["fallback_attempted"] = True
+        fallback_output_dir = (
+            result_root / "_symbolic_fallback" / f"interactive_line_{line_no}"
+        )
+        fallback_builder = configured_builder(
+            build_mode="symbolic_fallback",
+            output_dir=fallback_output_dir,
+        )
+        fallback_started = time.perf_counter()
+        try:
+            with logger.timed(
+                "build_builder_build",
+                input_line_no=line_no,
+                build_mode="symbolic_fallback",
+            ):
+                solver = fallback_builder.build(
+                    max_attempts=metric_config["max_attempts"]
+                )
+            report["fallback_build_success"] = True
+            report["selected_build_mode"] = "symbolic_fallback"
+            report["symbolic_fallback_report"] = fallback_debug_report(
+                solver.proof.dep_graph
+            )
+            builder = fallback_builder
+        except ProofBuildError as fallback_error:
+            report["fallback_error_type"] = fallback_error.last_error_type
+            report["fallback_error_phase"] = fallback_error.phase
+            setattr(fallback_error, "interactive_build_report", report)
+            raise
+        finally:
+            report["fallback_build_elapsed_time"] = (
+                time.perf_counter() - fallback_started
+            )
     precompile_report = builder.last_precompile_report
     logger.event(
         "build_precompile_report",
@@ -504,36 +967,242 @@ def build_solver_for_first_line(
             else None
         ),
     )
-    return solver, problem, builder.last_compiled_problem, builder.last_precompile_report
+    return InteractiveBuildOutcome(
+        solver=solver,
+        problem=problem,
+        compiled_problem=builder.last_compiled_problem,
+        precompile_report=builder.last_precompile_report,
+        report=report,
+    )
 
 
-def render_solver_figures(solver, rendered_dir: Path, *, round_id: int | None = None) -> dict[str, str]:
+def _visual_name(value: Any) -> str:
+    return str(value).strip().split("@", 1)[0].lower()
+
+
+def _solver_visual_point_coords(
+    solver: Any,
+    visual_hints: VisualHints,
+    visible_segments: Iterable[tuple[str, str]] | None = None,
+) -> dict[str, tuple[float, float]]:
+    from newclid.dependencies.symbols import Point
+
+    graph = getattr(solver.proof, "symbols_graph", None)
+    coords: dict[str, tuple[float, float]] = {}
+    if graph is not None:
+        try:
+            points = graph.nodes_of_type(Point)
+        except Exception:
+            points = ()
+        for point in points:
+            numeric = getattr(point, "num", None)
+            name = _visual_name(getattr(point, "name", ""))
+            if not name or numeric is None:
+                continue
+            try:
+                x, y = float(numeric.x), float(numeric.y)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if math.isfinite(x) and math.isfinite(y):
+                coords[name] = (x, y)
+
+    visible_names = {
+        _visual_name(name) for name in visual_hints.point_coords
+    }
+    segments = visible_segments if visible_segments is not None else visual_hints.segments
+    for segment in segments:
+        if isinstance(segment, (list, tuple)) and len(segment) >= 2:
+            visible_names.update(_visual_name(name) for name in segment[:2])
+
+    # Hints are a fallback for points that have no numeric write-back yet.
+    for name, value in visual_hints.point_coords.items():
+        clean_name = _visual_name(name)
+        if clean_name not in coords:
+            coords[clean_name] = value
+    if visible_names:
+        coords = {name: value for name, value in coords.items() if name in visible_names}
+    return coords
+
+
+def _visual_point_line_distance(
+    point: tuple[float, float],
+    start: tuple[float, float],
+    end: tuple[float, float],
+) -> float:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = math.hypot(dx, dy)
+    if length <= 1e-12:
+        return math.inf
+    return abs(dx * (start[1] - point[1]) - (start[0] - point[0]) * dy) / length
+
+
+def _visual_intersection_point_name(
+    point_coords: Mapping[str, Iterable[float]],
+    first: tuple[str, str],
+    second: tuple[str, str],
+) -> str | None:
+    if any(name not in point_coords for name in (*first, *second)):
+        return None
+    a = tuple(float(value) for value in point_coords[first[0]])
+    b = tuple(float(value) for value in point_coords[first[1]])
+    c = tuple(float(value) for value in point_coords[second[0]])
+    d = tuple(float(value) for value in point_coords[second[1]])
+    scale = max(math.dist(a, b), math.dist(c, d), 1.0)
+    candidates: list[tuple[float, str]] = []
+    for name, raw_point in point_coords.items():
+        point = tuple(float(value) for value in raw_point)
+        error = _visual_point_line_distance(point, a, b) + _visual_point_line_distance(point, c, d)
+        if error <= scale * 1e-4:
+            candidates.append((error, name))
+    return min(candidates)[1] if candidates else None
+
+
+def _visual_markers_from_dsl(
+    construction_dsl: str,
+    point_coords: Mapping[str, Iterable[float]],
+) -> list[dict[str, Any]]:
+    """Extract black circle, cyclic, perpendicular and congruence markers."""
+
+    markers: list[dict[str, Any]] = []
+    congruence_pairs: list[tuple[tuple[str, str], tuple[str, str]]] = []
+    congruence_segments: list[tuple[str, str]] = []
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def canonical_segment(first: str, second: str) -> tuple[str, str]:
+        return tuple(sorted((first, second)))  # type: ignore[return-value]
+
+    def find(segment: tuple[str, str]) -> tuple[str, str]:
+        parent.setdefault(segment, segment)
+        root = segment
+        while parent[root] != root:
+            root = parent[root]
+        while parent[segment] != segment:
+            next_segment = parent[segment]
+            parent[segment] = root
+            segment = next_segment
+        return root
+
+    def union(first: tuple[str, str], second: tuple[str, str]) -> None:
+        first_root, second_root = find(first), find(second)
+        if first_root != second_root:
+            parent[second_root] = first_root
+
+    for clause in re.split(r"[;\n]+", construction_dsl):
+        tokens = clause.strip().split()
+        if len(tokens) < 3 or tokens[0].lower() != "assume":
+            continue
+        relation = tokens[1].lower()
+        raw_args = [_visual_name(token) for token in tokens[2:]]
+        args = raw_args[: raw_args.index("?")] if "?" in raw_args else raw_args
+        if relation == "cong" and len(args) >= 4:
+            first = canonical_segment(args[0], args[1])
+            second = canonical_segment(args[2], args[3])
+            union(first, second)
+            congruence_pairs.append((first, second))
+            for segment in (first, second):
+                if segment not in congruence_segments:
+                    congruence_segments.append(segment)
+        elif relation == "circle" and len(args) >= 2:
+            markers.append({"kind": "circle", "center": args[0], "point": args[1], "through_points": args[1:]})
+        elif relation == "cyclic" and len(args) >= 3:
+            markers.append({"kind": "circle", "points": args})
+        elif relation == "perp" and len(args) >= 4:
+            first = (args[0], args[1])
+            second = (args[2], args[3])
+            center = _visual_intersection_point_name(point_coords, first, second)
+            if center is not None:
+                first_arm = first[1] if first[0] == center else first[0]
+                second_arm = second[1] if second[0] == center else second[0]
+                markers.append(
+                    {
+                        "kind": "right_angle",
+                        "center": center,
+                        "arms": [first_arm, second_arm],
+                    }
+                )
+
+    equality_counts: dict[tuple[str, str], int] = {}
+    next_count = 1
+    for segment in congruence_segments:
+        root = find(segment)
+        if root not in equality_counts:
+            equality_counts[root] = next_count
+            next_count += 1
+    marked_segments: set[tuple[str, str]] = set()
+    for first, second in congruence_pairs:
+        count = equality_counts[find(first)]
+        for segment in (first, second):
+            if segment in marked_segments:
+                continue
+            marked_segments.add(segment)
+            markers.append({"kind": "congruence", "segment": list(segment), "count": count})
+    return markers
+
+
+def render_solver_figures(
+    solver,
+    rendered_dir: Path,
+    *,
+    visual_hints: VisualHints,
+    construction_dsl: str,
+) -> dict[str, str]:
+    from newclid.numerical.visual_renderer import render_visual_hints_figure
+
     rendered_dir.mkdir(parents=True, exist_ok=True)
-    outputs: dict[str, str] = {}
-
-    problem_svg = rendered_dir / "problem_figure.svg"
-    solver.draw_problem_figure(out_file=problem_svg)
-    outputs["problem_figure"] = str(problem_svg)
-
-    proof_svg = rendered_dir / "proof_figure.svg"
-    solver.draw_figure(out_file=proof_svg)
-    outputs["proof_figure"] = str(proof_svg)
-
-    if round_id is not None:
-        round_svg = rendered_dir / f"proof_round_{round_id}.svg"
-        solver.draw_figure(out_file=round_svg)
-        outputs["proof_figure_round"] = str(round_svg)
-
-    return outputs
+    dep_graph = getattr(getattr(solver, "proof", None), "dep_graph", None)
+    graph_segments = sorted(
+        tuple(segment)
+        for segment in getattr(dep_graph, "visible_segments", ())
+        if isinstance(segment, (list, tuple)) and len(segment) >= 2
+    )
+    effective_segments = graph_segments or list(visual_hints.segments)
+    point_coords = _solver_visual_point_coords(
+        solver,
+        visual_hints,
+        effective_segments,
+    )
+    markers = _visual_markers_from_dsl(construction_dsl, point_coords)
+    output_path = rendered_dir / "problem_figure.png"
+    render_metadata = render_visual_hints_figure(
+        point_coords=point_coords,
+        visible_segments=effective_segments,
+        output_path=output_path,
+        pixels=512,
+        markers=markers,
+        show_parallel_markers=False,
+    )
+    metadata_path = rendered_dir / "problem_figure_render_metadata.json"
+    metadata_path.write_text(
+        json.dumps(
+            {
+                **render_metadata,
+                "raw_visual_hint_segments": [
+                    list(segment) for segment in visual_hints.segments
+                ],
+                "dependency_graph_visible_segments": [
+                    list(segment) for segment in effective_segments
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "problem_figure": str(output_path),
+        "problem_figure_render_metadata": str(metadata_path),
+    }
 
 
 def run_interactive_rounds(
     *,
     input_path: Path,
+    problem_name: str | None,
     summary_out: Path,
     llm_out: Path,
     seed: int,
     timeout: int,
+    compute_symbolic_retry_timeout: int | None = None,
     rules_path: Path,
     config_path: Path | None,
     result_root: Path,
@@ -541,9 +1210,14 @@ def run_interactive_rounds(
     llm_include_premises: bool,
     emit_angle3_semantic_affine: bool,
     angle_closure_numeric_local_split: bool,
+    length_residual_legacy_fallback: bool,
+    graph_threshold: int,
     use_visual_segments: bool,
     visible_segments: list[tuple[str, str]],
     visual_point_coords: dict[str, tuple[float, float]],
+    symbolic_fallback_on_build_failure: bool,
+    force_symbolic_fallback_build: bool,
+    symbolic_fallback_topology_tolerance: float,
     render_figures: bool,
     llm_feedback_language: str,
     phase_logger: PhaseLogger | None = None,
@@ -553,17 +1227,27 @@ def run_interactive_rounds(
         from newclid.configs import load_solver_config
         from newclid.interactive.session import InteractiveSolverSession
 
+    config_overrides: dict[str, Any] = {
+        "enable_numeric_solver": True,
+        "numeric_debug": True,
+        "numeric_writeback": True,
+        "numeric_symbolic_feedback": False,
+        "llm_include_premises": llm_include_premises,
+        "emit_angle3_semantic_affine": emit_angle3_semantic_affine,
+        "use_visual_segments": use_visual_segments,
+        "angle_closure_allow_numeric_local_split": angle_closure_numeric_local_split,
+        "length_closure_residual_legacy_fallback": length_residual_legacy_fallback,
+        "graph_threshold": graph_threshold,
+    }
+    if compute_symbolic_retry_timeout is not None:
+        config_overrides["compute_symbolic_retry_timeout"] = max(
+            1, int(compute_symbolic_retry_timeout)
+        )
+
     with logger.timed("load_solver_config"):
         config = load_solver_config(
             config_path,
-            enable_numeric_solver=True,
-            numeric_debug=True,
-            numeric_writeback=True,
-            numeric_symbolic_feedback=False,
-            llm_include_premises=llm_include_premises,
-            emit_angle3_semantic_affine=emit_angle3_semantic_affine,
-            use_visual_segments=use_visual_segments,
-            angle_closure_allow_numeric_local_split=angle_closure_numeric_local_split,
+            **config_overrides,
         )
 
     records: list[dict[str, Any]] = []
@@ -572,7 +1256,9 @@ def run_interactive_rounds(
     solver = None
     round_id = 0
     first_problem_text = ""
+    initial_build_report: dict[str, Any] | None = None
     rendered_dir = summary_out.parent / "rendered"
+    visual_hints = VisualHints(visible_segments, visual_point_coords, problem_name)
 
     with logger.timed("read_input", input_path=input_path):
         lines = read_text_with_fallback(input_path).splitlines()
@@ -608,9 +1294,10 @@ def run_interactive_rounds(
             if round_id == 1:
                 with logger.timed("build_total", round_id=round_id, input_line_no=input_line_no):
                     build_started = time.perf_counter()
-                    solver, problem, compiled_problem, precompile_report = build_solver_for_first_line(
+                    build_outcome = build_solver_for_first_line(
                         raw_line=stripped,
                         line_no=input_line_no,
+                        problem_name=problem_name,
                         seed=seed,
                         rules_path=rules_path,
                         result_root=result_root,
@@ -618,8 +1305,22 @@ def run_interactive_rounds(
                         use_visual_segments=use_visual_segments,
                         visible_segments=visible_segments,
                         visual_point_coords=visual_point_coords,
+                        symbolic_fallback_on_build_failure=(
+                            symbolic_fallback_on_build_failure
+                        ),
+                        force_symbolic_fallback_build=(
+                            force_symbolic_fallback_build
+                        ),
+                        symbolic_fallback_topology_tolerance=(
+                            symbolic_fallback_topology_tolerance
+                        ),
                         phase_logger=logger,
                     )
+                    solver = build_outcome.solver
+                    problem = build_outcome.problem
+                    compiled_problem = build_outcome.compiled_problem
+                    precompile_report = build_outcome.precompile_report
+                    initial_build_report = build_outcome.report
                     build_elapsed = time.perf_counter() - build_started
                 first_problem_text = str(problem)
                 if compiled_problem is not None:
@@ -644,7 +1345,12 @@ def run_interactive_rounds(
                 if render_figures:
                     render_started = time.perf_counter()
                     with logger.timed("render_initial", round_id=round_id, input_line_no=input_line_no):
-                        render_solver_figures(solver, rendered_dir, round_id=round_id)
+                        render_solver_figures(
+                            solver,
+                            rendered_dir,
+                            visual_hints=visual_hints,
+                            construction_dsl=first_problem_text.split("?", 1)[0],
+                        )
                     render_elapsed += time.perf_counter() - render_started
 
             if session is None or solver is None:
@@ -664,12 +1370,6 @@ def run_interactive_rounds(
                 solve_elapsed = time.perf_counter() - solve_started
             graph_size_after = len(solver.proof.dep_graph.hyper_graph)
             elapsed = time.perf_counter() - started
-            if render_figures:
-                render_started = time.perf_counter()
-                with logger.timed("render_after_solve", round_id=round_id, input_line_no=input_line_no):
-                    render_solver_figures(solver, rendered_dir, round_id=round_id)
-                render_elapsed += time.perf_counter() - render_started
-
             if premises_ignored:
                 result = dict(result)
                 result.setdefault("notes", []).append(
@@ -696,6 +1396,7 @@ def run_interactive_rounds(
                 record["compiled_dsl"] = compiled_problem_text
             if precompile_report_data is not None:
                 record["precompile_report"] = precompile_report_data
+            attach_build_report(record, initial_build_report)
             records.append(record)
             with logger.timed("feedback_format", round_id=round_id, input_line_no=input_line_no):
                 feedback_started = time.perf_counter()
@@ -718,6 +1419,17 @@ def run_interactive_rounds(
             )
         except Exception as exc:
             elapsed = time.perf_counter() - started
+            exception_build_report = getattr(
+                exc,
+                "interactive_build_report",
+                initial_build_report,
+            )
+            if round_id == 1 and build_elapsed == 0.0 and exception_build_report:
+                build_elapsed = float(
+                    exception_build_report.get("strict_build_elapsed_time") or 0.0
+                ) + float(
+                    exception_build_report.get("fallback_build_elapsed_time") or 0.0
+                )
             graph_size_after = len(solver.proof.dep_graph.hyper_graph) if solver is not None else graph_size_before
             record = {
                 "round_id": round_id,
@@ -741,6 +1453,7 @@ def run_interactive_rounds(
                 "error": short_error(exc),
                 "traceback": traceback.format_exc(),
             }
+            attach_build_report(record, exception_build_report)
             records.append(record)
             logger.event(
                 "round_error",
@@ -773,6 +1486,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--input", required=True, type=Path, help="Input txt file; each non-comment line is one interactive round.")
+    parser.add_argument(
+        "--problem-name",
+        default=None,
+        help="Problem id used to select keyed coordinate priors. Defaults to the visual JSON problem field or a numeric input parent folder.",
+    )
     parser.add_argument("--summary_out", required=True, type=Path, help="JSONL summary output path.")
     parser.add_argument("--llm_out", required=True, type=Path, help="Line-oriented concise LLM feedback output path.")
     parser.add_argument(
@@ -790,6 +1508,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=998244353)
     parser.add_argument("--max_level", type=int, default=500, help="Compatibility argument; DDAR timeout is controlled by --timeout.")
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument(
+        "--compute-symbolic-retry-timeout",
+        type=int,
+        default=None,
+        help=(
+            "Override only compute_symbolic_retry_timeout for the DDAR retry; "
+            "the default remains the solver-config value."
+        ),
+    )
     parser.add_argument("--config", type=Path, default=None, help="Optional solver config JSON path.")
     parser.add_argument("--llm-include-premises", action=argparse.BooleanOptionalAction, default=False, help="Whether LLM feedback should include premise/support details.")
     parser.add_argument(
@@ -811,6 +1538,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow angle_closure to use numeric coordinates as guarded topology for local angle splits.",
     )
     parser.add_argument(
+        "--length-residual-legacy-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run the legacy target-local residual fallback after residual linearization fails.",
+    )
+    parser.add_argument(
+        "--graph-threshold",
+        type=int,
+        default=10,
+        help="Use full-graph algebraic closure when the problem has at most this many points; 0 disables.",
+    )
+    parser.add_argument(
         "--render-figures",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -823,19 +1562,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use visible segment guards for angle splits, topology aliases, and polygon checks.",
     )
     parser.add_argument(
-        "--visual-hints-json",
         "--visual-segments-json",
-        dest="visual_segments_json",
         type=Path,
         default=None,
-        help=(
-            "Optional YOLO/preprocess JSON containing point coordinates and "
-            "line_instances; --visual-segments-json is a compatibility alias."
-        ),
+        help="Optional preprocess result JSON containing line_instances.",
     )
     parser.add_argument("--rules", type=Path, default=DEFAULT_RULES)
     parser.add_argument("--result-root", type=Path, default=None)
     parser.add_argument("--metric-prior-json", type=Path, default=None)
+    parser.add_argument(
+        "--symbolic-fallback-on-build-failure",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Retry a recoverable strict build failure with a fresh symbolic fallback ProofState.",
+    )
+    parser.add_argument(
+        "--force-symbolic-fallback-build",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Skip strict metric build and start from a fresh symbolic fallback "
+            "ProofState. Intended for a second subprocess after strict hard timeout."
+        ),
+    )
+    parser.add_argument(
+        "--symbolic-fallback-topology-tolerance",
+        type=float,
+        default=1e-2,
+        help="Tolerance used only by lazy topology checks in symbolic fallback mode.",
+    )
 
     parser.add_argument("--metric-debug", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--metric-max-attempts", type=int, default=5)
@@ -903,17 +1658,23 @@ def main() -> None:
     }
     with phase_logger.timed("load_visual_hints", visual_segments_json=args.visual_segments_json):
         visual_hints = load_visual_hints(args.visual_segments_json)
+    inferred_problem_name = args.problem_name or visual_hints.problem_name
+    if inferred_problem_name is None and args.input.parent.name.isdigit():
+        inferred_problem_name = args.input.parent.name
     phase_logger.event(
         "visual_hints_loaded",
+        problem_name=inferred_problem_name,
         visible_segment_count=len(visual_hints.segments),
         visual_point_coord_count=len(visual_hints.point_coords),
     )
     records = run_interactive_rounds(
         input_path=args.input,
+        problem_name=inferred_problem_name,
         summary_out=args.summary_out,
         llm_out=args.llm_out,
         seed=args.seed,
         timeout=args.timeout,
+        compute_symbolic_retry_timeout=args.compute_symbolic_retry_timeout,
         rules_path=args.rules,
         config_path=args.config,
         result_root=result_root,
@@ -921,9 +1682,18 @@ def main() -> None:
         llm_include_premises=args.llm_include_premises,
         emit_angle3_semantic_affine=args.emit_angle3_semantic_affine,
         angle_closure_numeric_local_split=args.angle_closure_numeric_local_split,
+        length_residual_legacy_fallback=args.length_residual_legacy_fallback,
+        graph_threshold=args.graph_threshold,
         use_visual_segments=args.use_visual_segments,
         visible_segments=visual_hints.segments,
         visual_point_coords=visual_hints.point_coords,
+        symbolic_fallback_on_build_failure=(
+            args.symbolic_fallback_on_build_failure
+        ),
+        force_symbolic_fallback_build=args.force_symbolic_fallback_build,
+        symbolic_fallback_topology_tolerance=(
+            args.symbolic_fallback_topology_tolerance
+        ),
         render_figures=args.render_figures,
         llm_feedback_language=args.llm_feedback_language,
         phase_logger=phase_logger,

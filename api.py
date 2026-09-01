@@ -157,6 +157,7 @@ class GeometricSolverBuilder:
         self.use_visual_segments: bool = True
         self.visible_segments: list[tuple[str, str]] = []
         self.visual_point_coords: dict[str, tuple[float, float]] = {}
+        self.allow_metric_candidate_acceleration = False
 
     @property
     def defs(self) -> dict[str, DefinitionJGEX]:
@@ -221,6 +222,9 @@ class GeometricSolverBuilder:
                 metric_builder_config=self.metric_builder_config,
                 use_visual_segments=self.use_visual_segments,
                 visible_segments=self.visible_segments,
+                allow_metric_candidate_acceleration=(
+                    self.allow_metric_candidate_acceleration
+                ),
             )
             _runner_phase_event(
                 "api_proof_state_build_end",
@@ -284,6 +288,12 @@ class GeometricSolverBuilder:
 
     def with_problem_precompiler(self, *, enabled: bool = True) -> Self:
         self.precompile_problem_enabled = enabled
+        return self
+
+    def with_metric_candidate_validation(self, *, enabled: bool = True) -> Self:
+        """Allow trusted metric validation for construction-only builds."""
+
+        self.allow_metric_candidate_acceleration = enabled
         return self
 
     def del_goals(self) -> Self:

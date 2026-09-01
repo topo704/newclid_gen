@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from itertools import combinations
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Collection, NamedTuple
@@ -12,6 +13,64 @@ class VisualHints(NamedTuple):
 
     segments: list[tuple[str, str]]
     point_coords: dict[str, tuple[float, float]]
+
+
+def dsl_implied_visible_segments(problem: Any) -> list[tuple[str, str]]:
+    """Return visible edges implied by explicit line-related DSL premises."""
+
+    segments: list[tuple[str, str]] = []
+    for raw_tokens in getattr(problem, "assumptions", ()):
+        tokens = tuple(str(token) for token in raw_tokens)
+        if not tokens:
+            continue
+        predicate = tokens[0].casefold()
+        points = tuple(_clean_point_name(token) for token in tokens[1:])
+        if predicate == "coll" and len(points) >= 3:
+            candidates = combinations(points, 2)
+        elif predicate in {"midp", "midpoint"} and len(points) >= 3:
+            midpoint, left, right = points[:3]
+            candidates = ((midpoint, left), (midpoint, right), (left, right))
+        else:
+            continue
+        for first, second in candidates:
+            if first and second and first != second:
+                segments.append((first, second))
+    return segments
+
+
+def merge_visible_segments(
+    base_segments: Collection[tuple[str, str]],
+    derived_segments: Collection[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Merge visual and DSL-implied edges while preserving input order."""
+
+    merged: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for first, second in (*base_segments, *derived_segments):
+        segment = (_clean_point_name(first), _clean_point_name(second))
+        if not segment[0] or not segment[1] or segment[0] == segment[1]:
+            continue
+        key = tuple(sorted(segment, key=lambda name: (name.casefold(), name)))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(segment)
+    return merged
+
+
+def augment_visual_hints_from_problem(
+    hints: VisualHints,
+    problem: Any,
+) -> VisualHints:
+    """Add explicit DSL edges before problem precompilation."""
+
+    return VisualHints(
+        segments=merge_visible_segments(
+            hints.segments,
+            dsl_implied_visible_segments(problem),
+        ),
+        point_coords=dict(hints.point_coords),
+    )
 
 
 @dataclass(frozen=True)
