@@ -61,6 +61,7 @@ class ProveTransition:
     derived_a: tuple[dict[str, Any], ...]
     child_proof_fingerprint: str
     merged_into_node_id: str | None = None
+    teaching_proof_trace: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

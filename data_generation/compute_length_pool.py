@@ -635,6 +635,35 @@ def build_length_formula_pool(dep_graph: Any) -> FormulaPool:
                     },
                 )
             )
+        # Preserve the direct consequence of the two midpoint equations.
+        # Otherwise an affine elimination may prefer an unrelated metric
+        # route even though DDAR has already certified that each half segment
+        # is exactly half of the whole segment.
+        for endpoint in (left, right):
+            equation = sp.Eq(
+                length_symbol(midpoint, endpoint),
+                length_symbol(left, right) / 2,
+                evaluate=False,
+            )
+            pool.add(
+                FormulaInstance(
+                    formula_id=_formula_id("midp_length_halving", equation),
+                    formula_name="midp_length_halving",
+                    equation=equation,
+                    formula_domain="length",
+                    symbols=tuple(sorted(equation.free_symbols, key=symbol_name)),
+                    structural_dependencies=("midp",),
+                    source_statements=_statement_texts((statement,)),
+                    allowed_output_domains=("length",),
+                    metadata={
+                        "midpoint": midpoint.name,
+                        "left": left.name,
+                        "right": right.name,
+                        "half_segment": [midpoint.name, endpoint.name],
+                        "whole_segment": [left.name, right.name],
+                    },
+                )
+            )
 
     for group in get_line_relation_index(dep_graph).groups:
         points = [

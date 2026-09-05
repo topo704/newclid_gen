@@ -26,6 +26,7 @@ from newclid.data_generation.compute_intervention import (
     _event_ancestors,
     _expand_angle_trig_constants,
     _select_minimal_candidates,
+    _special_angle_from_values,
     _trig_lift_map,
 )
 from newclid.data_generation.compute_propagation import (
@@ -436,6 +437,7 @@ def _add_constant_event(
     known_names_before: tuple[str, ...] = (),
     effective_input_symbols: tuple[str, ...] = (),
     materialization_input_symbols: tuple[str, ...] | None = None,
+    teaching_input_symbols: tuple[str, ...] | None = None,
     structural_proof_bundle: Mapping[str, Any] | None = None,
     presentation_evidence: tuple[dict[str, Any], ...] = (),
     linearization_trace: tuple[dict[str, Any], ...] = (),
@@ -459,6 +461,8 @@ def _add_constant_event(
     constants[symbol] = constant
     if materialization_input_symbols is None:
         materialization_input_symbols = effective_input_symbols
+    if teaching_input_symbols is None:
+        teaching_input_symbols = effective_input_symbols
     if structural_proof_bundle is None:
         structural_proof_bundle = {}
         for evidence in presentation_evidence:
@@ -491,6 +495,7 @@ def _add_constant_event(
         known_names_before=known_names_before,
         effective_input_symbols=effective_input_symbols,
         materialization_input_symbols=tuple(sorted(set(materialization_input_symbols))),
+        teaching_input_symbols=tuple(sorted(set(teaching_input_symbols))),
         structural_proof_bundle=dict(structural_proof_bundle),
         presentation_evidence=presentation_evidence,
         linearization_trace=linearization_trace,
@@ -1669,6 +1674,52 @@ def _run_length_linearized_affine_step(
                 }
             )
         ) or ("length_affine_linearization",)
+        # A minimal affine residual can hide a value that is a genuine
+        # replay prerequisite.  Preserve it only when the *current-known
+        # single-record* check actually verified such a boundary.  The
+        # ``not_found`` diagnostic lists every cached length it tried, not a
+        # semantic prerequisite.  Treating that diagnostic as a dependency
+        # made geoqa_2340 teach ``BE, CD -> AB`` even though both quantities
+        # are irrelevant to AB's collinearity + similarity system.
+        current_known_refinement = support_minimization.get(
+            "current_known_refinement", {}
+        )
+        refinement_names: tuple[str, ...] = ()
+        if (
+            isinstance(current_known_refinement, Mapping)
+            and str(current_known_refinement.get("status") or "")
+            == "current_known_single_record"
+        ):
+            refinement_names = tuple(
+                str(name)
+                for name in (
+                    current_known_refinement.get("selected_input_symbols")
+                    or current_known_refinement.get("known_length_symbols")
+                    or ()
+                )
+            )
+        premise_names = {
+            symbol_name(known_symbol)
+            for known_symbol, known_constant in constants.items()
+            if known_constant.source == "premise"
+        }
+        teaching_input_names = tuple(
+            sorted(
+                {
+                    str(name)
+                    for name in refinement_names
+                    if str(name).startswith("LEN__")
+                    and str(name) != symbol_name(symbol)
+                    and str(name) not in premise_names
+                }
+            )
+            if (
+                len(support_keys) > 1
+                or len(support_formula_ids) > 1
+                or int(support_minimization.get("minimal_count", 0) or 0) > 1
+            )
+            else ()
+        )
         # Keep the formula instance(s) that explain a minimum affine support.
         # ``length_affine_linearization`` remains the executable witness, but
         # these entries drive pedagogical rendering and later audits.
@@ -1677,6 +1728,38 @@ def _run_length_linearized_affine_step(
             for formula_id in support_formula_ids
             if formula_id in formula_index
         )
+        # A two-term length_affine premise is a directed equality transfer
+        # when one side is the target, e.g. CM = CO.  The affine solver may
+        # have used CN as a numerical route to the same value, but CN is not
+        # the semantic input of this teaching step.  Prefer the other segment
+        # named by the explicit equality when the support contains no
+        # nonlinear/geometric system that would make that shortcut unsafe.
+        direct_equality_inputs: tuple[str, ...] = ()
+        evidence_names = {
+            str(evidence.get("formula_name") or "")
+            for evidence in formula_evidence
+            if isinstance(evidence, Mapping)
+            and evidence.get("formula_name")
+            not in {"minimal_equation_system", "length_affine_linearization"}
+        }
+        if evidence_names <= {"length_affine", "midp", "midpoint"}:
+            for evidence in formula_evidence:
+                if not isinstance(evidence, Mapping):
+                    continue
+                if str(evidence.get("formula_name") or "") != "length_affine":
+                    continue
+                equality_symbols = tuple(
+                    str(item)
+                    for item in evidence.get("symbols") or ()
+                    if str(item).startswith("LEN__")
+                )
+                if symbol_name(symbol) in equality_symbols and len(equality_symbols) == 2:
+                    direct_equality_inputs = tuple(
+                        item for item in equality_symbols if item != symbol_name(symbol)
+                    )
+                    break
+        if direct_equality_inputs:
+            teaching_input_names = direct_equality_inputs
         # The affine solver is permitted to use a different internal
         # elimination path from the pedagogical formula selected above.  The
         # selected records are the *verified minimal system* for this event;
@@ -1738,6 +1821,7 @@ def _run_length_linearized_affine_step(
             support_formula_ids=support_formula_ids,
             known_names_before=tuple(sorted(round_known_names)),
             effective_input_symbols=effective_input_names,
+            teaching_input_symbols=teaching_input_names,
             presentation_evidence=presentation_evidence,
             linearization_trace=linearization_trace_for_target(
                 symbol,
@@ -2898,6 +2982,79 @@ def _base_direct_certificates(
     later closure route.
     """
 
+    premise_symbols = {
+        symbol_name(symbol)
+        for symbol, constant in result.known_constants.items()
+        if constant.source == "premise"
+    }
+
+    def semantic_dependency_certificate(event: ConstantEvent) -> dict[str, Any]:
+        """State which non-premise values a direct event truly requires.
+
+        A direct closure event may have been numerically evaluated after other
+        derived constants were mounted.  Its affine residual can therefore be
+        deceptively small (or even constant).  This audit reconstructs the
+        dependency boundary from the geometric formula instances instead of
+        mistaking solver cache contents for givens.
+        """
+
+        target = symbol_name(event.constant.symbol)
+        semantic_evidence = [
+            item
+            for item in event.presentation_evidence
+            if isinstance(item, Mapping)
+            and str(item.get("formula_name") or "")
+            not in {"", "minimal_equation_system", "length_affine_linearization"}
+        ]
+        semantic_formula_ids = tuple(sorted({
+            str(item.get("formula_id")) for item in semantic_evidence
+            if item.get("formula_id")
+        }))
+        semantic_symbols = {
+            str(symbol)
+            for item in semantic_evidence
+            for symbol in (item.get("symbols") or ())
+            if str(symbol)
+        }
+        # Symbols eliminated inside a verified joint system (AB/AD in this
+        # example) are algebraic unknowns, not prior teaching actions.
+        internal_symbols: set[str] = set()
+        for item in event.presentation_evidence:
+            if not isinstance(item, Mapping) or item.get("evidence_type") != "minimal_linear_system":
+                continue
+            for row in item.get("equations") or ():
+                if not isinstance(row, Mapping):
+                    continue
+                equation_text = str(row.get("equation") or "")
+                if not equation_text:
+                    continue
+                try:
+                    equation = sp.sympify(equation_text)
+                except Exception:
+                    continue
+                internal_symbols.update(
+                    str(symbol)
+                    for symbol in equation.free_symbols
+                    if str(symbol) != target and str(symbol) in semantic_symbols
+                )
+        required_symbols = sorted(
+            semantic_symbols - {target} - premise_symbols - internal_symbols
+        )
+        legacy_inputs = tuple(str(item) for item in event.teaching_input_symbols if str(item))
+        return {
+            "status": "verified" if semantic_evidence else "opaque",
+            "target_symbol": target,
+            "premise_symbols": sorted(premise_symbols),
+            "semantic_formula_ids": list(semantic_formula_ids),
+            "semantic_symbols": sorted(semantic_symbols),
+            "joint_internal_symbols": sorted(internal_symbols),
+            "required_computed_symbols": required_symbols,
+            "unexpected_legacy_teaching_symbols": sorted(
+                set(legacy_inputs) - set(required_symbols)
+            ),
+            "closed_under_dsl_premises": bool(semantic_evidence) and not required_symbols,
+        }
+
     certificates: list[dict[str, Any]] = []
     for event in result.events:
         if ":trig_alias:" in (event.witness_formula_id or ""):
@@ -2905,6 +3062,7 @@ def _base_direct_certificates(
         goal = event.constant.compute_goal
         if not goal:
             continue
+        dependency = semantic_dependency_certificate(event)
         certificates.append(
             {
                 "target_symbol": symbol_name(event.constant.symbol),
@@ -2912,12 +3070,18 @@ def _base_direct_certificates(
                 "event_id": event.event_id,
                 "witness_formula_id": event.witness_formula_id,
                 "effective_input_symbols": list(event.effective_input_symbols),
+                "teaching_input_symbols": list(event.teaching_input_symbols),
                 "support_event_ids": list(event.support_event_ids),
                 "presentation_evidence": list(event.presentation_evidence),
                 "event": event.to_dict(),
                 "source": "initial_replay_capability",
                 "capability_kind": capability_kind,
-                "replay_scope": "original_dsl_single_goal",
+                "semantic_dependency_certificate": dependency,
+                "replay_scope": (
+                    "original_dsl_single_goal"
+                    if dependency["closed_under_dsl_premises"]
+                    else "requires_materialized_inputs"
+                ),
             }
         )
     return tuple(sorted(certificates, key=lambda item: (item["target_symbol"], item["event_id"])))
@@ -2971,6 +3135,15 @@ def _event_from_base_direct_certificate(
                 or ()
             )
         ),
+        teaching_input_symbols=tuple(
+            str(item)
+            for item in (
+                raw.get("teaching_input_symbols")
+                or raw.get("materialization_input_symbols")
+                or raw.get("effective_input_symbols")
+                or ()
+            )
+        ),
         structural_proof_bundle=dict(raw.get("structural_proof_bundle") or {}),
         presentation_evidence=tuple(
             dict(item) for item in raw.get("presentation_evidence") or () if isinstance(item, Mapping)
@@ -2994,6 +3167,7 @@ def _formula_name_static_rank(
         return {
             "area_const": 0,
             "area_affine": 0,
+            "midpoint_area_halving": 0,
             "sconst": 0,
             "triangle_area_base_height": 1,
             "rectangle_area": 1,
@@ -3010,6 +3184,7 @@ def _formula_name_static_rank(
         return {
             "minimal_equation_system": -1,
             "length_affine": 0,
+            "midp_length_halving": 0,
             "right_triangle_pythagorean": 1,
             "right_triangle_pythagorean_from_angle": 1,
             "pythagorean": 1,
@@ -3149,6 +3324,14 @@ def _event_formula_variants(
             witness_formula_id=formula.formula_id,
             support_event_ids=(),
             effective_input_symbols=(),
+            # These fields describe the formula that originally discovered
+            # the constant.  Once a planning variant selects another valid
+            # formula, retaining them makes `_event_input_names` silently
+            # reuse (for example) Heron's three sides for a midpoint-area
+            # theorem.  Empty values deliberately fall back to the selected
+            # FormulaInstance's own symbols.
+            materialization_input_symbols=(),
+            teaching_input_symbols=(),
         )
         semantic_key = semantic_variant_key(variant)
         if semantic_key in seen_semantic_variants:
@@ -4240,6 +4423,15 @@ def _direct_step_for_target(
     direct_new_inputs: list[str] = []
     direct_b_events: list[ConstantEvent] = []
     has_cross_domain_input = False
+    has_semantic_same_domain_input = False
+    # Most same-domain values are private algebraic unknowns.  A midpoint
+    # area-halving relation is different: its whole-triangle area is the
+    # explicit prerequisite for the half-triangle target and must become a B
+    # action rather than being silently eliminated.
+    structural_same_domain_input = core_formula.formula_name in {
+        "midpoint_area_halving",
+        "midp_length_halving",
+    }
 
     for input_name in _event_input_names(target, core_formula):
         input_domain = _symbol_domain_name(input_name)
@@ -4253,17 +4445,47 @@ def _direct_step_for_target(
         # bridge here.  For a trig target the angle must occur earlier in the
         # chain, and for a length/area target the trig value itself must occur
         # earlier.  This mirrors the interactive replay contract exactly.
-        if input_domain is None or input_domain == target.constant.domain:
+        if input_domain is None:
             continue
-        has_cross_domain_input = True
+        if input_domain == target.constant.domain:
+            # Same-domain formula symbols are often private unknowns that can
+            # be eliminated inside one solve.  They become teaching actions
+            # only when there is a separate, semantically independent event
+            # for the symbol.  Example: AC needs AB in a Pythagorean formula;
+            # AB is independently determined by the collinearity + similarity
+            # system in geoqa_2340, so omitting it produces an invalid AC leaf.
+            same_domain_dependency = _direct_input_event(
+                input_name,
+                event_by_symbol=event_by_symbol,
+                formula_index=formula_index,
+                leaf_dependency_names=leaf_dependency_names,
+                forbidden_symbol=target_name,
+            )
+            if not structural_same_domain_input and not (
+                same_domain_dependency is not None
+                and same_domain_dependency.constant.compute_goal
+                and _event_is_semantically_independent_leaf(
+                    same_domain_dependency,
+                    formula_index=formula_index,
+                )
+            ):
+                continue
+            if not structural_same_domain_input:
+                has_semantic_same_domain_input = True
+        else:
+            has_cross_domain_input = True
         if input_name in materialized_names:
             continue
-        dependency = _direct_input_event(
-            input_name,
-            event_by_symbol=event_by_symbol,
-            formula_index=formula_index,
-            leaf_dependency_names=leaf_dependency_names,
-            forbidden_symbol=target_name,
+        dependency = (
+            same_domain_dependency
+            if input_domain == target.constant.domain
+            else _direct_input_event(
+                input_name,
+                event_by_symbol=event_by_symbol,
+                formula_index=formula_index,
+                leaf_dependency_names=leaf_dependency_names,
+                forbidden_symbol=target_name,
+            )
         )
         if dependency is None or not dependency.constant.compute_goal:
             return None
@@ -4315,7 +4537,7 @@ def _direct_step_for_target(
 
     chain_has_cross_transition = any(
         item.constant.domain != target.constant.domain for item in b_events
-    ) or has_cross_domain_input
+    ) or has_cross_domain_input or structural_same_domain_input or has_semantic_same_domain_input
     if not chain_has_cross_transition and not allow_same_domain_step:
         return None
 
@@ -4333,6 +4555,8 @@ def _direct_step_for_target(
         "bootstrap": False,
         "direct_after_prior_state": False,
         "has_cross_domain_input": has_cross_domain_input,
+        "has_structural_same_domain_input": structural_same_domain_input,
+        "has_semantic_same_domain_input": has_semantic_same_domain_input,
     }
     action_log = tuple(goal for goal in (*step["b_goals"], target.constant.compute_goal) if goal)
     return step, action_log, tuple(parent_ids)
@@ -4368,8 +4592,14 @@ def _compressed_length_equation_system_candidate_from_event(
     if sp is None or target.constant.domain != "length":
         return None
     target_name = symbol_name(target.constant.symbol)
+    teaching_leaf_names = {
+        str(name) for name in target.teaching_input_symbols if str(name)
+    }
     if (
-        target_name in base_direct_a_forbidden_names
+        (
+            target_name in base_direct_a_forbidden_names
+            and not teaching_leaf_names
+        )
         or target_name in target_skip_names
         or target.constant.source != "discovery"
         or not target.constant.compute_goal
@@ -4444,15 +4674,19 @@ def _compressed_length_equation_system_candidate_from_event(
             if formula is None:
                 return False
 
-            # Once a non-root event has no recorded event parent, treat it as the
-            # actionable frontier.  Its own local derivation is what the B action
-            # asks the child state to materialize; expanding it would erase the
-            # intended intervention boundary.
+            # A designated teaching input is the actionable frontier.  Other
+            # no-parent events may be solver-mounted direct certificates whose
+            # formulas still need to be expanded into the joint system.  The
+            # old unconditional leaf boundary made AC look independent while
+            # the actual CD proof still depended on DF through the ACF and
+            # collinearity equations.
             if not is_target and not event.support_event_ids:
                 if event.constant.compute_goal:
-                    leaf_events.append(event)
-                    return True
-                return False
+                    if symbol_name(event.constant.symbol) in teaching_leaf_names:
+                        leaf_events.append(event)
+                        return True
+                else:
+                    return False
 
             formula_events.append((event, formula))
             for relative_formula in event_relative_formulas(event):
@@ -4742,7 +4976,14 @@ def _compressed_length_equation_system_candidate_from_event(
         metadata={
             "equation_kind": "minimal_equation_system",
             "source_formula_ids": source_formula_ids,
-            "source_equations": [str(item) for item in equations],
+            # Persist the original geometric equalities for teaching.  The
+            # residual polynomials in ``equations`` are an internal Groebner
+            # representation and can start with a negative term, e.g.
+            # ``-AB**2 + AD**2 - BD**2``; exposing those residuals produced
+            # confusing prose instead of ``AD²=AB²+BD²``.
+            "source_equations": list(dict.fromkeys(
+                str(formula.equation) for _event, formula in formula_events
+            )),
             "derived_equation": str(sp.Eq(derived, 0, evaluate=False)),
             "eliminated_symbols": [symbol_name(symbol) for symbol in intermediate_symbols],
             "leaf_subgoals": [event.constant.compute_goal for event in actions],
@@ -4831,6 +5072,7 @@ def _compressed_length_equation_system_candidate_from_event(
             },
         },
         action_log=action_log,
+        proof_signature="|".join(source_formula_ids),
     )
     candidate = _canonicalize_candidate(
         candidate,
@@ -4861,9 +5103,50 @@ def _candidate_from_event(
     allow_support_formula: bool = False,
 ) -> ComputeCandidate | None:
     target_name = symbol_name(target.constant.symbol)
+    # A direct trig certificate may be present in the frozen replay baseline
+    # before the shared planning event list is assembled.  Derive its explicit
+    # special-angle bridge locally as a fallback; otherwise the target remains
+    # a trig A (or is suppressed as a direct-base value), and no public
+    # angle3 candidate can be compared by the final selector.
+    if target.constant.compute_goal and target.constant.compute_goal not in trig_replacements:
+        trig = _trig_parts(target.constant.symbol)
+        if trig is not None and sp is not None:
+            kind, a, b, c = trig
+            # Inverse trig functions do not symbolically reduce values such as
+            # atan(sqrt(3)/3)/pi.  Use the same finite special-angle table as
+            # the main lift-map builder before falling back to inverse trig.
+            theta = _special_angle_from_values({kind: target.constant.value})
+            if theta is None:
+                theta = (
+                    angle_from_cos_expr(target.constant.value)
+                    if kind == "cos"
+                    else angle_from_tan_expr(target.constant.value)
+                    if kind == "tan"
+                    else angle_from_sin_expr(target.constant.value)
+                )
+            rational = maybe_rational(theta) if theta is not None else None
+            if rational is not None and 0 < rational < 1:
+                lifted_goal = f"angle3_compute {a} {b} {c}"
+                trig_replacements = {
+                    **dict(trig_replacements),
+                    target.constant.compute_goal: lifted_goal,
+                }
+                lifted_angle_values = {
+                    **dict(lifted_angle_values),
+                    lifted_goal: sp.Rational(rational.numerator, rational.denominator),
+                }
     # A direct-base quantity can be a teaching B node, but never an A node.
-    # This must happen before the support-plan semantic-transfer exception.
-    if target_name in base_direct_a_forbidden_names:
+    # The exception is a trig value that is immediately being lifted to a
+    # public angle goal.  Its direct certificate is precisely the theorem
+    # step needed before the explicit trig->angle bridge; forbidding it here
+    # would leave only a longer angle-topology route (geoqa_6695).
+    liftable_trig_target = bool(
+        target.constant.compute_goal
+        and trig_replacements.get(target.constant.compute_goal, "").startswith(
+            "angle3_compute "
+        )
+    )
+    if target_name in base_direct_a_forbidden_names and not liftable_trig_target:
         return None
     semantic_transfer_support = bool(_event_semantic_transfer_inputs(target))
     if (
@@ -4919,7 +5202,9 @@ def _candidate_from_event(
         return None
     chain_has_cross_transition = any(
         item.constant.domain != target.constant.domain for item in actions
-    ) or bool(final_step.get("has_cross_domain_input"))
+    ) or bool(final_step.get("has_cross_domain_input")) or bool(
+        final_step.get("has_structural_same_domain_input")
+    ) or bool(final_step.get("has_semantic_same_domain_input"))
     if not chain_has_cross_transition and candidate_role != "support_plan":
         return None
     candidate = ComputeCandidate.create(
@@ -4987,6 +5272,7 @@ def _candidate_from_event(
             },
         },
         action_log=action_log,
+        proof_signature=core_formula.formula_id,
     )
     canonical_trig_replacements = dict(trig_replacements)
     for goal in action_log[:-1]:
@@ -4998,6 +5284,13 @@ def _candidate_from_event(
         trig_replacements=canonical_trig_replacements,
         lifted_angle_values=lifted_angle_values,
     )
+    # Canonicalization can turn a trig target (for example
+    # ``cos_compute a b o``) into an ``angle3_compute`` goal.  Re-check the
+    # root-angle boundary after that rewrite: otherwise a DDAR-direct angle
+    # that is already mounted in S0 can re-enter the A pool through an
+    # independently discovered cosine/sine route.
+    if candidate.a_goal.display in target_skip_goals:
+        return None
     if _candidate_has_cycle(candidate):
         return None
     return candidate
@@ -5184,6 +5477,11 @@ def _bridge_support_candidate_from_event(
         trig_replacements=trig_replacements,
         lifted_angle_values=lifted_angle_values,
     )
+    # Keep the same post-canonicalization root-angle guard as the normal event
+    # path.  Bridge candidates may also start as a trig goal and become a
+    # root-mounted angle after special-value lifting.
+    if candidate.a_goal.display in target_skip_goals:
+        return None
     if _candidate_has_cycle(candidate):
         return None
     return candidate
@@ -5327,10 +5625,16 @@ def discover_compute_closure_candidates(
     base_direct_certificates = tuple(
         certificates_by_symbol[key] for key in sorted(certificates_by_symbol)
     )
+    # A root event is B-only only if its own semantic certificate closes from
+    # DSL premises.  A cached value with unmet inputs (AC <- AB in geoqa_2340)
+    # must remain expandable as a support plan instead of becoming a fake leaf.
     base_direct_a_forbidden_names = {
         str(item["target_symbol"])
         for item in base_direct_certificates
-        if item.get("target_symbol")
+        if (
+            item.get("target_symbol")
+            and str(item.get("replay_scope") or "") == "original_dsl_single_goal"
+        )
     }
     # A base-direct certificate is a replayable B capability, not an already
     # materialized fact.  Only numeric facts explicitly present in the DSL may

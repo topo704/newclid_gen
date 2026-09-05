@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
-from newclid.dependencies.dependency import NUMERICAL_CHECK, Dependency
+from newclid.dependencies.dependency import DIAGRAM_TOPOLOGY, NUMERICAL_CHECK, Dependency
 from newclid.dependencies.symbols import Point
 from newclid.numerical import nearly_zero
 from newclid.numerical.geometries import LineNum
 from newclid.predicates.angle_bridge import apply_predicate_bridges
 from newclid.predicates.collinearity import Coll
 from newclid.predicates.predicate import Predicate
+from newclid.symbolic_fallback import trusted_coordinate_topology_statement
 
 if TYPE_CHECKING:
     from newclid.dependencies.dependency_graph import DependencyGraph
@@ -54,7 +55,12 @@ class Between(Predicate):
 
     @classmethod
     def why(cls, statement: "Statement") -> Dependency:
-        return Dependency.mk(statement, NUMERICAL_CHECK, tuple())
+        reason = (
+            DIAGRAM_TOPOLOGY
+            if trusted_coordinate_topology_statement(statement)
+            else NUMERICAL_CHECK
+        )
+        return Dependency.mk(statement, reason, tuple())
 
     @classmethod
     def add(cls, dep: Dependency) -> None:
@@ -100,7 +106,12 @@ class SameRay(Predicate):
 
     @classmethod
     def why(cls, statement: "Statement") -> Dependency:
-        return Dependency.mk(statement, NUMERICAL_CHECK, tuple())
+        reason = (
+            DIAGRAM_TOPOLOGY
+            if trusted_coordinate_topology_statement(statement)
+            else NUMERICAL_CHECK
+        )
+        return Dependency.mk(statement, reason, tuple())
 
     @classmethod
     def add(cls, dep: Dependency) -> None:
@@ -138,7 +149,12 @@ class OppRay(Predicate):
 
     @classmethod
     def why(cls, statement: "Statement") -> Dependency:
-        return Dependency.mk(statement, NUMERICAL_CHECK, tuple())
+        reason = (
+            DIAGRAM_TOPOLOGY
+            if trusted_coordinate_topology_statement(statement)
+            else NUMERICAL_CHECK
+        )
+        return Dependency.mk(statement, reason, tuple())
 
     @classmethod
     def add(cls, dep: Dependency) -> None:

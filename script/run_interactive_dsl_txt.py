@@ -233,7 +233,10 @@ def _dsl_predicate_visible_segments(
     )
 
     segments: list[tuple[str, str]] = []
-    for tokens in getattr(problem, "assumptions", ()):
+    statement_sources = list(getattr(problem, "assumptions", ()))
+    for construction in getattr(problem, "constructions", ()):
+        statement_sources.extend(getattr(construction, "sentences", ()) or ())
+    for tokens in statement_sources:
         if not tokens:
             continue
         predicate = str(tokens[0]).casefold()

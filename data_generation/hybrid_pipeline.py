@@ -8,7 +8,7 @@ import math
 import re
 import sys
 import time
-from collections.abc import Iterable as IterableABC
+from collections.abc import Callable, Iterable as IterableABC
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -32,7 +32,16 @@ from newclid.data_generation.compute_delta import (
     diff_formula_snapshots,
     filter_delta_compute_candidates,
 )
-from newclid.data_generation.compute_intervention import discover_compute_candidates
+from newclid.data_generation.evidence_catalog import (
+    EvidenceCatalog,
+    compact_compute_candidate_payload,
+    hydrate_compute_candidate_payload,
+)
+from newclid.data_generation.compute_intervention import (
+    _canonicalize_candidate,
+    _trig_lift_map,
+    discover_compute_candidates,
+)
 from newclid.data_generation.compute_pipeline import (
     _filtered_visual_payload,
     _strip_dsl_comments,
@@ -68,6 +77,7 @@ from newclid.data_generation.hybrid_types import (
 from newclid.data_generation.state_fingerprint import proof_state_fingerprint
 from newclid.data_generation.visual_hints import (
     augment_visual_hints_from_problem,
+    augment_render_visual_hints_from_problem,
     canonicalize_visual_hints,
     load_visual_hints,
 )
@@ -87,6 +97,8 @@ DEFAULT_HYBRID_OUTPUT_ROOT = DEFAULT_OUTPUT_ROOT / "tests" / "hybrid"
 STATE_DIR_NAME = "s"
 SPECIAL_ACTION_DIR_NAME = "p"
 ROOT_NODE_ID = "r"
+COMPUTE_EVIDENCE_CATALOG_NAME = "evidence_catalog.json"
+FINAL_EVIDENCE_CATALOG_NAME = "final_evidence_catalog.json"
 
 
 @dataclass(frozen=True)
@@ -165,6 +177,224 @@ def _write_jsonl(path: Path, rows: Iterable[Any]) -> None:
             if attempt == 19:
                 raise
             time.sleep(0.05)
+
+
+def _compact_candidate_rows_for_persistence(
+    candidates: Iterable[ComputeCandidate],
+    *,
+    catalog_path: Path,
+    catalog_hint: str,
+) -> list[dict[str, Any]]:
+    """Serialize candidates with shared event/formula evidence stored once."""
+
+    catalog = EvidenceCatalog.load(catalog_path)
+    rows = [
+        compact_compute_candidate_payload(
+            candidate.to_dict(),
+            catalog=catalog,
+            catalog_hint=catalog_hint,
+        )
+        for candidate in candidates
+    ]
+    catalog.write()
+    return rows
+
+
+def _compact_intervention_payload(
+    intervention: Any,
+    *,
+    catalog_path: Path,
+    catalog_hint: str,
+) -> dict[str, Any]:
+    """Persist the diagnostic intervention without repeating candidate evidence."""
+
+    payload = intervention.to_dict()
+    catalog = EvidenceCatalog.load(catalog_path)
+    raw_candidates = payload.get("candidates") if isinstance(payload, Mapping) else None
+    if isinstance(raw_candidates, list):
+        payload["candidates"] = [
+            compact_compute_candidate_payload(
+                row,
+                catalog=catalog,
+                catalog_hint=catalog_hint,
+            )
+            for row in raw_candidates
+            if isinstance(row, Mapping)
+        ]
+    # Keep one complete audit copy of every propagation event in the catalog;
+    # branch result rows and base-direct certificates then point to that copy
+    # instead of embedding the same DDAR tree again.
+    for result_key in ("baseline",):
+        result = payload.get(result_key)
+        if isinstance(result, Mapping) and isinstance(result.get("events"), list):
+            compact_result = dict(result)
+            compact_result["events"] = [
+                catalog.reference("event", item) if isinstance(item, Mapping) else item
+                for item in result["events"]
+            ]
+            payload[result_key] = compact_result
+    branches = payload.get("branches")
+    if isinstance(branches, Mapping):
+        compact_branches: dict[str, Any] = {}
+        for key, result in branches.items():
+            if not isinstance(result, Mapping) or not isinstance(result.get("events"), list):
+                compact_branches[str(key)] = result
+                continue
+            compact_result = dict(result)
+            compact_result["events"] = [
+                catalog.reference("event", item) if isinstance(item, Mapping) else item
+                for item in result["events"]
+            ]
+            compact_branches[str(key)] = compact_result
+        payload["branches"] = compact_branches
+    certificates = payload.get("base_direct_certificates")
+    if isinstance(certificates, list):
+        compact_certificates: list[Any] = []
+        for raw_certificate in certificates:
+            if not isinstance(raw_certificate, Mapping):
+                compact_certificates.append(raw_certificate)
+                continue
+            certificate = dict(raw_certificate)
+            event = certificate.get("event")
+            if isinstance(event, Mapping):
+                certificate["event"] = catalog.reference("event", event)
+            compact_certificates.append(certificate)
+        payload["base_direct_certificates"] = compact_certificates
+    payload["evidence_catalog"] = catalog_hint
+    payload["evidence_schema_version"] = 1
+    catalog.write()
+    return payload
+
+
+def _hydrate_intervention_payload(
+    payload: Mapping[str, Any],
+    *,
+    intervention_path: Path,
+) -> dict[str, Any]:
+    """Resolve a compact intervention before downstream final reconstruction."""
+
+    result = dict(payload)
+    hint = str(result.get("evidence_catalog") or "")
+    catalog_path = intervention_path.parent / (hint or COMPUTE_EVIDENCE_CATALOG_NAME)
+    if not catalog_path.is_file():
+        return result
+    catalog = EvidenceCatalog.load(catalog_path)
+    for result_key in ("baseline",):
+        branch = result.get(result_key)
+        if isinstance(branch, Mapping) and isinstance(branch.get("events"), list):
+            hydrated = dict(branch)
+            hydrated["events"] = [catalog.resolve(item) for item in branch["events"]]
+            result[result_key] = hydrated
+    branches = result.get("branches")
+    if isinstance(branches, Mapping):
+        hydrated_branches: dict[str, Any] = {}
+        for key, branch in branches.items():
+            if not isinstance(branch, Mapping) or not isinstance(branch.get("events"), list):
+                hydrated_branches[str(key)] = branch
+                continue
+            hydrated = dict(branch)
+            hydrated["events"] = [catalog.resolve(item) for item in branch["events"]]
+            hydrated_branches[str(key)] = hydrated
+        result["branches"] = hydrated_branches
+    certificates = result.get("base_direct_certificates")
+    if isinstance(certificates, list):
+        hydrated_certificates: list[Any] = []
+        for raw_certificate in certificates:
+            if not isinstance(raw_certificate, Mapping):
+                hydrated_certificates.append(raw_certificate)
+                continue
+            certificate = dict(raw_certificate)
+            if "event" in certificate:
+                certificate["event"] = catalog.resolve(certificate["event"])
+            hydrated_certificates.append(certificate)
+        result["base_direct_certificates"] = hydrated_certificates
+    return result
+
+
+def _compact_suppressed_candidate_rows(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    catalog_path: Path,
+    catalog_hint: str,
+) -> list[dict[str, Any]]:
+    """Compact diagnostic rows that nest a rejected candidate payload."""
+
+    catalog = EvidenceCatalog.load(catalog_path)
+    compacted: list[dict[str, Any]] = []
+    for raw in rows:
+        row = dict(raw)
+        candidate = row.get("candidate")
+        if isinstance(candidate, Mapping):
+            row["candidate"] = compact_compute_candidate_payload(
+                candidate,
+                catalog=catalog,
+                catalog_hint=catalog_hint,
+            )
+        compacted.append(row)
+    catalog.write()
+    return compacted
+
+
+def _hydrate_candidate_row_from_path(
+    payload: Mapping[str, Any],
+    *,
+    candidate_path: Path,
+) -> dict[str, Any]:
+    """Resolve a persisted candidate's evidence references before reuse."""
+
+    debug = payload.get("discovery_debug")
+    hint = (
+        str(debug.get("evidence_catalog") or "")
+        if isinstance(debug, Mapping)
+        else ""
+    )
+    catalog_path = candidate_path.parent / (hint or COMPUTE_EVIDENCE_CATALOG_NAME)
+    catalog = EvidenceCatalog.load(catalog_path) if catalog_path.is_file() else None
+    return hydrate_compute_candidate_payload(payload, catalog=catalog)
+
+
+def _compact_final_dataset_payload(
+    payload: Mapping[str, Any],
+    *,
+    run_dir: Path,
+) -> dict[str, Any]:
+    """Compact final samples after reasoning/SFT fields have been produced.
+
+    The compacting happens last: all in-process reasoning still sees the full
+    trace, while the persisted final dataset remains self-contained through a
+    run-level catalog reference.
+    """
+
+    result = dict(payload)
+    catalog = EvidenceCatalog.load(run_dir / FINAL_EVIDENCE_CATALOG_NAME)
+    samples: list[Any] = []
+    for raw_sample in payload.get("samples") or ():
+        if not isinstance(raw_sample, Mapping):
+            samples.append(raw_sample)
+            continue
+        sample = dict(raw_sample)
+        raw_candidate = sample.get("raw_candidate")
+        if isinstance(raw_candidate, Mapping):
+            sample["raw_candidate"] = compact_compute_candidate_payload(
+                raw_candidate,
+                catalog=catalog,
+                catalog_hint=FINAL_EVIDENCE_CATALOG_NAME,
+            )
+        context = sample.get("_final_event_context")
+        if isinstance(context, Mapping) and isinstance(context.get("events"), list):
+            compact_context = dict(context)
+            compact_context["events"] = [
+                catalog.reference("event", item)
+                if isinstance(item, Mapping) else item
+                for item in context["events"]
+            ]
+            sample["_final_event_context"] = compact_context
+        samples.append(sample)
+    result["samples"] = samples
+    result["evidence_catalog"] = FINAL_EVIDENCE_CATALOG_NAME
+    result["evidence_schema_version"] = 1
+    catalog.write()
+    return result
 
 
 def _append_jsonl(path: Path, row: Any) -> None:
@@ -633,12 +863,10 @@ def _redundant_probe_result(
                     reason="redundant_angle3_eq_known_relation_already_queued",
                 )
             seen_angle_keys.add(seen_key)
-            return _materializable_known_probe_result(
-                tokens=tokens,
-                fingerprint=fingerprint,
-                reason="angle3_eq_semantically_known_not_materialized",
-                extra_debug={"angle3_prefilter_key": relation_key},
-            )
+            # Equality classes are only a candidate de-duplication aid.  They
+            # are not a proof certificate: continue into the frozen symbolic
+            # probe so a structural action carries its actual equations.
+            return None
         if relation_key in seen_angle_keys:
             return _skipped_probe_result(
                 tokens=tokens,
@@ -727,9 +955,167 @@ def _candidate_with_base_direct_certificates(
     certificates = _mapping_or_attr(intervention, "base_direct_certificates", ()) or ()
     if not certificates:
         return candidate
+
+    def compact_formula_evidence(value: Any) -> dict[str, Any] | None:
+        """Retain a formula edge without duplicating its DDAR proof forest."""
+
+        def compact_structural_proof(bundle: Mapping[str, Any]) -> tuple[list[dict[str, str]], str]:
+            """Keep only the formal facts needed to teach a triangle proof."""
+
+            facts: list[dict[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            unsafe = False
+
+            def visit(node: Any) -> None:
+                nonlocal unsafe
+                if not isinstance(node, Mapping):
+                    return
+                statement = " ".join(str(node.get("statement") or "").split())
+                reason = str(node.get("reason") or "")
+                if reason == "Numerical Check":
+                    unsafe = True
+                if statement and (statement, reason) not in seen:
+                    seen.add((statement, reason))
+                    facts.append({"statement": statement, "reason": reason})
+                for premise in node.get("premises") or ():
+                    visit(premise)
+
+            for root in bundle.get("roots") or ():
+                visit(root)
+            status = "numerical_checked" if unsafe else (
+                "ddar_complete" if bundle.get("complete") else "unverified"
+            )
+            return facts, status
+
+        if not isinstance(value, Mapping):
+            return None
+        formula_name = str(value.get("formula_name") or "")
+        if not formula_name or formula_name in {
+            "minimal_equation_system",
+            "length_affine_linearization",
+        }:
+            return None
+        compact = {
+            key: value[key]
+            for key in (
+                "evidence_type",
+                "formula_id",
+                "formula_name",
+                "formula_domain",
+                "allowed_output_domains",
+                "equation",
+                "symbols",
+                "source_statements",
+                "structural_dependencies",
+            )
+            if key in value
+        }
+        metadata = value.get("metadata")
+        if isinstance(metadata, Mapping):
+            compact_metadata = {
+                key: metadata[key]
+                for key in (
+                    "semantic_origin",
+                    "triangle",
+                    "variant",
+                    "right_vertex",
+                    "acute_vertex",
+                    "midpoint",
+                    "left",
+                    "right",
+                    "half_segment",
+                    "whole_segment",
+                    "visible_edges",
+                )
+                if key in metadata
+            }
+            # Similarity/congruence is not merely a label on a length
+            # equation: its DDAR proof becomes an explicit teaching node.
+            # Keep this bounded, content-addressed bundle so AA/SAS/HL can be
+            # rendered later without cloning it into every candidate file.
+            if formula_name in {
+                "global_simtri", "global_simtrir", "global_contri", "global_contrir",
+            } and isinstance(metadata.get("ddar_proof_bundle"), Mapping):
+                proof_facts, proof_status = compact_structural_proof(
+                    metadata["ddar_proof_bundle"]
+                )
+                compact_metadata["teaching_proof_facts"] = proof_facts
+                compact_metadata["teaching_proof_status"] = proof_status
+            if compact_metadata:
+                compact["metadata"] = compact_metadata
+        return compact or None
+
+    def compact_certificate(item: Mapping[str, Any]) -> dict[str, Any]:
+        """Keep the teaching boundary, not a duplicate DDAR proof forest.
+
+        Each candidate receives this list for final graph normalization.  The
+        old shallow copy embedded every ``presentation_evidence`` tree once
+        per candidate; a single AA-similarity proof then inflated geoqa_2340's
+        intervention output beyond 100MB and prevented final SFT export.  The
+        selected action event remains fully persisted elsewhere in the
+        candidate plan, so rendering retains its auditable local evidence.
+        """
+
+        event = item.get("event")
+        compact_event: dict[str, Any] | None = None
+        if isinstance(event, Mapping):
+            compact_event = {
+                key: event[key]
+                for key in (
+                    "event_id",
+                    "constant",
+                    "branch",
+                    "round_index",
+                    "witness_formula_id",
+                    "support_event_ids",
+                    "support_formula_ids",
+                    "known_names_before",
+                    "effective_input_symbols",
+                    "materialization_input_symbols",
+                    "teaching_input_symbols",
+                    "semantic_steps",
+                )
+                if key in event
+            }
+            formulas = [
+                compact_formula_evidence(evidence)
+                for evidence in event.get("presentation_evidence") or ()
+            ]
+            formulas = [formula for formula in formulas if formula is not None]
+            if formulas:
+                compact_event["presentation_evidence"] = formulas
+        compact = {
+            key: item[key]
+            for key in (
+                "target_symbol",
+                "compute_goal",
+                "event_id",
+                "witness_formula_id",
+                "effective_input_symbols",
+                "teaching_input_symbols",
+                "support_event_ids",
+                "source",
+                "capability_kind",
+                "replay_scope",
+                "semantic_dependency_certificate",
+            )
+            if key in item
+        }
+        if compact_event is not None:
+            compact["event"] = compact_event
+            formulas = compact_event.get("presentation_evidence") or ()
+            if formulas:
+                # A base-direct affine value can require a *joint* geometric
+                # system (e.g. collinear split + similar-triangle ratio).
+                # Keep the legacy first formula for old readers, but make the
+                # complete teaching bundle authoritative for new DAG export.
+                compact["teaching_formula"] = dict(formulas[0])
+                compact["teaching_formula_bundle"] = [dict(formula) for formula in formulas]
+        return compact
+
     debug = dict(candidate.discovery_debug or {})
     debug["base_direct_certificates"] = [
-        dict(item) for item in certificates if isinstance(item, Mapping)
+        compact_certificate(item) for item in certificates if isinstance(item, Mapping)
     ]
     return replace(candidate, discovery_debug=debug)
 
@@ -1028,6 +1414,128 @@ def _source_action_group_for_derived_a(
     return ()
 
 
+def _prove_trace_statement_display(statement: Any) -> str:
+    """Render one prove-trace statement for the human-facing teaching chain."""
+
+    normalized = " ".join(str(statement or "").strip().split())
+    tokens = normalized.split()
+    if len(tokens) == 7 and tokens[0] == "angle3_eq":
+        left = "∠" + "".join(item.upper() for item in tokens[1:4])
+        right = "∠" + "".join(item.upper() for item in tokens[4:7])
+        return f"{left} = {right}"
+    if len(tokens) == 7 and tokens[0] == "contri":
+        left = "".join(item.upper() for item in tokens[1:4])
+        right = "".join(item.upper() for item in tokens[4:7])
+        return f"△{left}≅△{right}"
+    if len(tokens) == 5 and tokens[0] == "cong":
+        return f"{tokens[1].upper()}{tokens[2].upper()} = {tokens[3].upper()}{tokens[4].upper()}"
+    return normalized
+
+
+def _direct_prove_dependency_record(
+    proof: Any,
+    statement_text: str,
+) -> dict[str, Any]:
+    """Persist the direct DDAR certificate for one intermediate prove fact.
+
+    The full solver proof graph is intentionally not copied into every final
+    sample. For a teaching proof, the theorem, its direct premises, and the
+    selected B certificates are the auditable boundary we need.
+    """
+
+    normalized = " ".join(str(statement_text or "").strip().split())
+    statement = _statement_for_tokens(proof, normalized.split())
+    if statement is None:
+        return {
+            "statement": normalized,
+            "status": "missing",
+            "premises": [],
+        }
+    dependency = proof.dep_graph.hyper_graph.get(statement)
+    if dependency is None:
+        return {
+            "statement": statement.to_str(),
+            "predicate": statement.predicate.NAME,
+            "status": "missing",
+            "premises": [],
+        }
+    return {
+        "statement": statement.to_str(),
+        "predicate": statement.predicate.NAME,
+        "reason": dependency.reason,
+        "premises": [premise.to_str() for premise in dependency.why],
+        "status": "proved",
+    }
+
+
+def _build_teaching_proof_trace(
+    *,
+    derived: Mapping[str, Any],
+    source_b: Iterable[str],
+    result_by_statement: Mapping[str, CandidateProbeResult],
+    child_proof: Any,
+    action_group: Iterable[Iterable[str]],
+) -> dict[str, Any]:
+    """Build the explicit B1/B2/ASA/corresponding-side teaching trace.
+
+    ``action_group`` remains grouped for solver replay. The returned trace is
+    a presentation certificate and deliberately expands the proof into the
+    logical order expected by SFT data.
+    """
+
+    b_steps: list[dict[str, Any]] = []
+    normalized_source_b = [str(item) for item in source_b if str(item)]
+    for statement_text in normalized_source_b:
+        result = result_by_statement.get(statement_text)
+        if result is None:
+            b_steps.append({"statement": statement_text, "status": "missing"})
+            continue
+        row = result.to_dict()
+        b_steps.append(
+            {
+                "statement": statement_text,
+                "candidate_tokens": list(result.candidate_tokens),
+                "status": row.get("status"),
+                "support_dependencies": list(result.support_dependencies),
+                "support_equations": list(result.support_equations),
+                "support_equation_metadata": row.get("debug", {}).get(
+                    "support_equation_metadata", []
+                ),
+            }
+        )
+
+    intermediate_steps: list[dict[str, Any]] = []
+    for dependency_text in derived.get("immediate_dependencies") or ():
+        dependency_text = str(dependency_text)
+        parts = dependency_text.split()
+        if not parts or parts[0] not in {"contri", "contrir"}:
+            continue
+        intermediate_steps.append(
+            _direct_prove_dependency_record(child_proof, dependency_text)
+        )
+
+    final_statement = str(derived.get("statement") or "")
+    final_step = {
+        "statement": final_statement,
+        "predicate": str(derived.get("predicate") or ""),
+        "reason": str(derived.get("reason") or ""),
+        "premises": [
+            str(item) for item in derived.get("immediate_dependencies") or ()
+        ],
+        "status": "proved" if final_statement else "missing",
+    }
+    return {
+        "schema_version": "prove_teaching_trace_v1",
+        "execution_action_group": [
+            [str(token) for token in action]
+            for action in action_group
+        ],
+        "b_steps": b_steps,
+        "intermediate_steps": intermediate_steps,
+        "final_step": final_step,
+    }
+
+
 def _commit_special_perp_if_needed(
     proof: Any,
     result: CandidateProbeResult,
@@ -1309,6 +1817,12 @@ def _structural_compute_candidates_from_intervention(
         else "global_compute_candidate"
     )
     events = tuple(_events_from_intervention(intervention))
+    # Structural-delta candidates are assembled here rather than by the
+    # closure planner, so they must receive the same special-trig
+    # representation lift (e.g. tan(π/6) -> angle3) before entering the final
+    # candidate pool.  Without this, the identical closure event could be
+    # exposed as a raw trig A while the closure path is canonicalised.
+    trig_replacements, lifted_angle_values = _trig_lift_map(events)
     event_by_id = {event.event_id: event for event in events}
     event_by_symbol = {
         symbol_name(event.constant.symbol): event
@@ -1580,7 +2094,10 @@ def _structural_compute_candidates_from_intervention(
         if not (formula_ids & delta):
             continue
         goal = event.constant.compute_goal
-        if symbol_name(event.constant.symbol) in base_direct_a_forbidden_symbols:
+        if (
+            symbol_name(event.constant.symbol) in base_direct_a_forbidden_symbols
+            and event.constant.compute_goal not in trig_replacements
+        ):
             # A direct-base value remains available as an expandable B node,
             # but a structural delta must not resurrect it as a new A target.
             continue
@@ -1686,6 +2203,11 @@ def _structural_compute_candidates_from_intervention(
                 },
             },
         )
+        candidate = _canonicalize_candidate(
+            candidate,
+            trig_replacements=trig_replacements,
+            lifted_angle_values=lifted_angle_values,
+        )
         candidates[candidate.candidate_id] = candidate
 
         # The affine closure can expose a target through a compact residual
@@ -1763,6 +2285,11 @@ def _structural_compute_candidates_from_intervention(
                         action_log=route_actions,
                         discovery_debug=semantic_debug,
                     )
+                    semantic_candidate = _canonicalize_candidate(
+                        semantic_candidate,
+                        trig_replacements=trig_replacements,
+                        lifted_angle_values=lifted_angle_values,
+                    )
                     candidates[semantic_candidate.candidate_id] = semantic_candidate
     return tuple(candidates[key] for key in sorted(candidates))
 
@@ -1822,6 +2349,7 @@ def _materialize_state(
     probe_config: dict[str, Any] | None,
     allow_partial_ddar: bool,
     ddar_recovery_max_rounds: int,
+    pre_ddar_render: Callable[[Any], None] | None = None,
     diagnostics_dir: Path | None = None,
 ) -> _MaterializedState:
     # The solver may recreate ``state_dir`` while compiling the problem.  B-set
@@ -1850,6 +2378,8 @@ def _materialize_state(
         # the materialization log directory after build and before the first
         # proof-graph snapshot as well as before each later snapshot.
         logs_dir.mkdir(parents=True, exist_ok=True)
+        if pre_ddar_render is not None:
+            pre_ddar_render(solver.proof)
         facts_before_initial_ddar = set(solver.proof.dep_graph.hyper_graph)
         _write_dependency_trace(
             logs_dir / "pre_initial_ddar_dependencies.jsonl",
@@ -1951,22 +2481,16 @@ def _materialize_state(
                         statement_text=statement_text,
                     )
                 elif action_tuple and action_tuple[0] == "angle3_eq":
-                    angle_index = _AngleAliasIndex(solver.proof)
-                    key_kind_pair = angle_index.angle_eq_prefilter_key(action_tuple)
-                    if key_kind_pair is not None and key_kind_pair[0] == "known_equal_angle":
-                        result = _materializable_known_probe_result(
-                            tokens=action_tuple,
-                            fingerprint=fingerprint,
-                            reason="angle3_eq_semantically_known_not_materialized",
-                            extra_debug={"angle3_prefilter_key": key_kind_pair[1]},
-                        )
-                    else:
-                        result = probe_candidate(
-                            solver.proof,
-                            action_tuple,
-                            config=probe_config,
-                            require_numerical_check=True,
-                        )
+                    # A semantic alias is useful only if the frozen symbolic
+                    # state can replay it with a concrete angle-equation
+                    # certificate.  Previously these actions were inserted
+                    # without a probe, leaving an unclosed structural B.
+                    result = probe_candidate(
+                        solver.proof,
+                        action_tuple,
+                        config=probe_config,
+                        require_numerical_check=True,
+                    )
                 else:
                     result = probe_candidate(
                         solver.proof,
@@ -2162,6 +2686,14 @@ def _explore_b_set_on_copy(
         ddar_recovery_max_rounds=ddar_recovery_max_rounds,
         diagnostics_dir=diagnostics_dir,
     )
+    # Keep the causal delta, including intentionally un-attributed rows, in
+    # the exploration directory.  Otherwise a non-SFT-safe root-closure gap
+    # is visible only as a count in the summary and its equation certificate
+    # is lost from the intermediate logs.
+    _write_json(state_dir / "derived_a.json", list(materialized.last_derived_a))
+    _write_json(
+        diagnostics_dir / "derived_a.json", list(materialized.last_derived_a)
+    )
     return _BSetExploration(
         action_group=normalized_group,
         materialized=materialized,
@@ -2285,6 +2817,17 @@ def _final_angle_key(goal_text: str) -> tuple[str, str, str] | None:
     left, vertex, right = (token.casefold() for token in tokens[1:])
     endpoint0, endpoint1 = sorted((left, right))
     return vertex, endpoint0, endpoint1
+
+
+def _final_angle_goal_aliases(goal_text: str) -> tuple[str, ...]:
+    """Return both endpoint orders for one non-directed angle quantity."""
+
+    tokens = _final_goal_tokens(goal_text)
+    if len(tokens) != 4 or tokens[0] not in _FINAL_ANGLE_PRIORITY:
+        return (str(goal_text),) if str(goal_text) else ()
+    forward = " ".join(tokens)
+    reverse = " ".join((tokens[0], tokens[3], tokens[2], tokens[1]))
+    return _final_unique_chain((forward, reverse))
 
 
 def _final_angle_key_from_symbol(symbol: str | None) -> tuple[str, str, str] | None:
@@ -2547,9 +3090,18 @@ def _final_candidate_is_useful(candidate: ComputeCandidate) -> bool:
 def _final_structural_prefix(candidate: ComputeCandidate) -> tuple[str, ...]:
     debug = candidate.discovery_debug if isinstance(candidate.discovery_debug, Mapping) else {}
     origin = debug.get("hybrid_origin") if isinstance(debug, Mapping) else {}
-    actions = origin.get("structural_action_log") if isinstance(origin, Mapping) else ()
+    plan = debug.get("state_tree_plan") if isinstance(debug, Mapping) else {}
+    actions = (
+        origin.get("structural_action_log")
+        if isinstance(origin, Mapping) and origin.get("structural_action_log")
+        else debug.get("structural_prove_actions")
+        if isinstance(debug, Mapping) and debug.get("structural_prove_actions")
+        else plan.get("structural_prove_actions")
+        if isinstance(plan, Mapping)
+        else ()
+    )
     prefix: list[str] = []
-    if isinstance(actions, list):
+    if isinstance(actions, (list, tuple)):
         for raw_action in actions:
             if isinstance(raw_action, (list, tuple)):
                 text = " ".join(str(token) for token in raw_action)
@@ -2605,12 +3157,19 @@ def _final_dataset_record(candidate: ComputeCandidate, *, node_id: str) -> dict[
         for item in chain
         if _final_is_compute_goal(item) and item != candidate.a_goal.display
     )
+    structural_b_goals = _final_structural_prefix(candidate)
+    # The public B field denotes the intervention boundary.  Keep numerical
+    # replay prerequisites separately: exposing a downstream lcompute as B
+    # erased the prove action that actually changed the DDAR state.
+    display_b_goals = structural_b_goals or tuple(
+        goal.display for goal in candidate.b_goals
+    )
     return {
         "id": candidate.candidate_id,
         "node_id": node_id,
         "type": "compute",
         "a_goal": candidate.a_goal.display,
-        "b_goals": [goal.display for goal in candidate.b_goals],
+        "b_goals": list(display_b_goals),
         "route": candidate.route,
         "chain": list(chain),
         "chain_display": " -> ".join(chain),
@@ -2869,6 +3428,18 @@ def _final_is_compute_goal(goal: str) -> bool:
     return bool(tokens) and tokens[0].endswith("compute")
 
 
+def _final_is_teaching_goal(goal: str) -> bool:
+    """Return whether text names a persisted compute/prove teaching node."""
+
+    if _final_is_compute_goal(goal):
+        return True
+    tokens = _final_goal_tokens(goal)
+    return bool(tokens) and (
+        (tokens[0] == "prove" and len(tokens) >= 2)
+        or (tokens[0] == "derive" and len(tokens) >= 2)
+    )
+
+
 def _final_is_length_goal(goal: str) -> bool:
     tokens = _final_goal_tokens(goal)
     return len(tokens) == 3 and tokens[0] == "lcompute"
@@ -2920,9 +3491,12 @@ def _final_event_materialization_symbols(event: Mapping[str, Any]) -> tuple[str,
     keep this compatibility boundary in one place.
     """
 
-    raw = event.get("materialization_input_symbols") or event.get(
-        "effective_input_symbols"
-    ) or ()
+    raw = (
+        event.get("teaching_input_symbols")
+        or event.get("materialization_input_symbols")
+        or event.get("effective_input_symbols")
+        or ()
+    )
     return tuple(str(item) for item in raw if str(item))
 
 
@@ -4002,6 +4576,1315 @@ def _final_branch_linearization(
     return tuple(blocks)
 
 
+def _midpoint_shortcut_teaching_certificate(
+    record: Mapping[str, Any],
+) -> tuple[tuple[str, ...], Mapping[str, Any]] | None:
+    """Recover a short, directed midpoint route from persisted event steps.
+
+    Numerical closure may eliminate the whole segment of a midpoint before it
+    emits a half (for example it first emits AD and later transfers AD=BD).
+    The event's semantic steps still retain the stronger teaching route
+    ``cos∠AOB -> AB -> BD``.  Reconstruct that route for either midpoint half
+    without changing the numerical solver or treating an equal-length fact as
+    a numerical premise.
+    """
+
+    target_goal = str(record.get("a_goal") or "")
+    target_symbol = _final_symbol_for_goal(target_goal) or ""
+    target_parts = target_symbol.split("__")
+    target_goal_parts = target_goal.split()
+    raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+    if not target_symbol or not isinstance(debug, Mapping):
+        return None
+
+    events: list[Mapping[str, Any]] = []
+    seen_events: set[str] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, Mapping):
+            event_id = str(value.get("event_id") or "")
+            if event_id and event_id not in seen_events and isinstance(value.get("constant"), Mapping):
+                seen_events.add(event_id)
+                events.append(value)
+            for key in ("action_events", "explanation_events", "b_events"):
+                for child in value.get(key) or ():
+                    visit(child)
+            plan = value.get("state_tree_plan")
+            if isinstance(plan, Mapping):
+                for step in plan.get("expanded_steps") or plan.get("steps") or ():
+                    visit(step)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child)
+
+    visit(debug)
+
+    # Extract one law-of-cosines native whole-segment calculation and a
+    # midpoint declaration from the semantic event stream.  The projection
+    # may have used the *other* half as its numerical target; the midpoint
+    # relation applies symmetrically to both halves.
+    for event in events:
+        steps = [item for item in event.get("semantic_steps") or () if isinstance(item, Mapping)]
+        law_steps = [
+            item for item in steps
+            if str(item.get("formula_name") or "") == "law_of_cosines"
+            and str(item.get("output_symbol") or "").startswith("LEN__")
+        ]
+        midpoint_statements = [
+            str(statement)
+            for item in steps
+            for statement in item.get("source_statements") or ()
+            if str(statement).split()[:1] == ["midp"]
+        ]
+        if not law_steps or not midpoint_statements:
+            continue
+        for midpoint_statement in midpoint_statements:
+            tokens = midpoint_statement.split()
+            if len(tokens) != 4:
+                continue
+            midpoint, first, second = (item.lower() for item in tokens[1:])
+            whole_symbol = _final_symbol_for_goal(f"lcompute {first} {second}") or ""
+            target_is_half = (
+                len(target_goal_parts) == 3
+                and target_goal_parts[0] == "lcompute"
+                and frozenset(item.lower() for item in target_goal_parts[1:])
+                in {
+                    frozenset((first, midpoint)),
+                    frozenset((midpoint, second)),
+                }
+            )
+            law_step = next(
+                (item for item in law_steps if str(item.get("output_symbol") or "") == whole_symbol),
+                None,
+            )
+            if law_step is None:
+                continue
+            if target_is_half:
+                # Do not collapse the semantic route into one leaf.  ``AB``
+                # is a same-domain input of the midpoint formula and
+                # ``cos∠AOB`` is a cross-domain input of the cosine theorem;
+                # both must be materialised in the teaching graph before the
+                # inference-side solver is asked for the next quantity.  The
+                # companion helper below turns this certificate into the
+                # explicit ``cos -> AB -> half`` step sequence.
+                whole_goal = f"lcompute {first} {second}"
+                return (whole_goal,), {
+                    "formula_id": (
+                        f"midp_length_halving:{law_step.get('formula_id')}:"
+                        f"{target_symbol}"
+                    ),
+                    "formula_name": "midp_length_halving",
+                    "formula_domain": "length",
+                    "equation": f"Eq({target_symbol}, {whole_symbol}/2)",
+                    "symbols": [whole_symbol, target_symbol],
+                    "source_statements": [
+                        midpoint_statement,
+                    ],
+                    "structural_dependencies": ["midp"],
+                    "metadata": {
+                        "base_formula": dict(law_step),
+                        "midpoint": midpoint,
+                        "left": first,
+                        "right": second,
+                        "half_segment": target_parts[1:] if len(target_parts) == 3 else (),
+                        "whole_segment": [first, second],
+                        "semantic_origin": "midpoint_length_halving",
+                    },
+                }
+
+            # For the altitude length, select the triangle using the half
+            # that has the short midpoint route, rather than the arbitrary
+            # first Pythagorean orientation retained by numerical closure.
+            if (
+                len(target_parts) == 3
+                and target_parts[0] == "LEN"
+                and midpoint in target_parts[1:]
+                and target_parts[1] not in {first, second}
+                and target_parts[2] not in {first, second}
+            ):
+                half_endpoint = second
+                half_goal = f"lcompute {half_endpoint} {midpoint}"
+                half_symbol = _final_symbol_for_goal(
+                    half_goal
+                ) or ""
+                if not half_symbol:
+                    continue
+                other = target_parts[1] if target_parts[2] == midpoint else target_parts[2]
+                return (
+                    (half_goal,),
+                    {
+                        "formula_id": f"pythagorean:midpoint_half:{target_symbol}",
+                        "formula_name": "pythagorean",
+                        "formula_domain": "length",
+                        "equation": f"Eq(LEN__{half_endpoint}__{other}**2, {half_symbol}**2 + {target_symbol}**2)",
+                        "symbols": [half_symbol, target_symbol],
+                        "source_statements": [midpoint_statement],
+                        "structural_dependencies": ["midp", "perp", "coll"],
+                        "metadata": {
+                            "triangle": [half_endpoint, midpoint, other],
+                            "vertex": midpoint,
+                            "left": half_endpoint,
+                            "right": other,
+                            "semantic_origin": "midpoint_half_pythagorean",
+                        },
+                    },
+                )
+    return None
+
+
+def _midpoint_explicit_teaching_steps(
+    record: Mapping[str, Any],
+) -> dict[str, Mapping[str, Any]]:
+    """Expand an audited midpoint certificate into replayable teaching steps.
+
+    A numeric closure can use a relative substitution to reach a midpoint half
+    without ever emitting the whole segment as a standalone event.  That is
+    fine for closure, but it is not a valid inference-side teaching route:
+    each cross-domain quantity and every certificate-declared non-premise
+    input must occur in the graph.  Preserve the native law-of-cosines formula
+    as a teaching-only intermediate instead of inventing a numerical fact.
+    """
+
+    certificate = _midpoint_shortcut_teaching_certificate(record)
+    if certificate is None:
+        return {}
+    dependencies, half_formula = certificate
+    if (
+        len(dependencies) != 1
+        or not isinstance(half_formula, Mapping)
+        or str(half_formula.get("formula_name") or "") != "midp_length_halving"
+    ):
+        return {}
+    whole_goal = str(dependencies[0])
+    base = (half_formula.get("metadata") or {}).get("base_formula")
+    if not isinstance(base, Mapping):
+        return {}
+    output_symbol = str(base.get("output_symbol") or "")
+    cosine_symbol = next(
+        (
+            str(symbol)
+            for symbol in (base.get("input_symbols") or base.get("symbols") or ())
+            if str(symbol).startswith("COS__")
+        ),
+        "",
+    )
+    if not output_symbol or not cosine_symbol:
+        return {}
+    cosine_parts = cosine_symbol.split("__")
+    if len(cosine_parts) != 4:
+        return {}
+    angle_symbol = "ANG3__" + "__".join(cosine_parts[1:])
+    cosine_goal = "cos_compute " + " ".join(cosine_parts[1:])
+    angle_goal = "angle3_compute " + " ".join(cosine_parts[1:])
+    target_goal = str(record.get("a_goal") or "")
+    if _final_symbol_for_goal(whole_goal) != output_symbol or not target_goal:
+        return {}
+
+    cosine_formula = {
+        "formula_id": f"angle_to_trig:teaching:{cosine_symbol}",
+        "formula_name": "angle_to_trig",
+        "formula_domain": "trig",
+        "equation": f"Eq({cosine_symbol}, cos(pi*{angle_symbol}))",
+        "symbols": [angle_symbol, cosine_symbol],
+        "source_statements": [],
+        "structural_dependencies": [],
+        "metadata": {
+            "input_angle_goal": angle_goal,
+            "semantic_origin": "explicit_cross_domain_materialization",
+        },
+    }
+    whole_formula = dict(base)
+    whole_metadata = dict(whole_formula.get("metadata") or {})
+    whole_metadata.update(
+        {
+            "semantic_origin": "teaching_intermediate_formula_output",
+            "triangle": [cosine_parts[1], cosine_parts[3], cosine_parts[2]],
+            "explicit_premise_symbols": [
+                str(symbol)
+                for symbol in whole_formula.get("input_symbols") or ()
+                if str(symbol) != cosine_symbol
+            ],
+        }
+    )
+    whole_formula["metadata"] = whole_metadata
+    return {
+        cosine_goal: {
+            "dependencies": (),
+            "core_formula": cosine_formula,
+            "kind": "deterministic_teaching_bridge",
+        },
+        whole_goal: {
+            "dependencies": (cosine_goal,),
+            "core_formula": whole_formula,
+            "kind": "teaching_intermediate_formula_application",
+        },
+        target_goal: {
+            "dependencies": (whole_goal,),
+            "core_formula": dict(half_formula),
+            "kind": "selected_plan_application",
+        },
+    }
+
+
+def _base_direct_explicit_teaching_steps(
+    record: Mapping[str, Any],
+) -> dict[str, Mapping[str, Any]]:
+    """Turn compact base-direct certificates into complete teaching edges.
+
+    Base-direct values are B-only capabilities, not ordinary A candidates.
+    Their compact certificate used to retain only an event ID, so the final
+    DAG could name the B goal but had neither its formula nor local prose.
+    Keep the compact formula and explicitly expose an angle-to-trig bridge
+    whenever that is the formula's non-premise cross-domain input.
+    """
+
+    raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+    construction = str(
+        record.get("construction_dsl")
+        or (raw.get("construction_dsl") if isinstance(raw, Mapping) else "")
+        or ""
+    )
+    if not isinstance(debug, Mapping):
+        return {}
+
+    direct_angle_symbols = {
+        "ANG3__" + "__".join(points)
+        for clause in construction.split(";")
+        for raw_tokens in [clause.strip().split()]
+        for tokens in [raw_tokens[1:] if raw_tokens[:1] == ["assume"] else raw_tokens]
+        if len(tokens) >= 4 and tokens[0] in {"angle3_const", "angle3_value"}
+        for points in (tokens[1:4], (tokens[3], tokens[2], tokens[1]))
+    }
+    result: dict[str, Mapping[str, Any]] = {}
+
+    def premise_key(statement: Any) -> tuple[Any, ...]:
+        tokens = tuple(str(statement or "").strip().casefold().split())
+        if tokens[:1] == ("assume",):
+            tokens = tokens[1:]
+        if len(tokens) == 5 and tokens[0] == "cong":
+            left = tuple(sorted(tokens[1:3]))
+            right = tuple(sorted(tokens[3:5]))
+            return ("cong", *sorted((left, right)))
+        return tokens
+
+    explicit_premises = {
+        premise_key(clause)
+        for clause in re.split(r"[;\n]+", construction)
+        if str(clause).strip()
+    }
+
+    def has_numerical_check(value: Any) -> bool:
+        if not isinstance(value, Mapping):
+            return False
+        if str(value.get("reason") or "") == "Numerical Check":
+            return True
+        return any(has_numerical_check(item) for item in value.get("premises") or ())
+
+    def structural_steps(
+        formulas: Iterable[Mapping[str, Any]],
+    ) -> tuple[tuple[str, ...], dict[str, Mapping[str, Any]]]:
+        """Materialize DDAR triangle relations as prove -> relation nodes."""
+
+        dependencies: list[str] = []
+        steps: dict[str, Mapping[str, Any]] = {}
+        for formula in formulas:
+            formula_name = str(formula.get("formula_name") or "")
+            if formula_name not in {
+                "global_simtri", "global_simtrir", "global_contri", "global_contrir",
+            }:
+                continue
+            statement = next(
+                (
+                    str(item)
+                    for item in formula.get("source_statements") or ()
+                    if str(item).split() and str(item).split()[0] in {
+                        "simtri", "simtrir", "contri", "contrir"
+                    }
+                ),
+                "",
+            )
+            if not statement:
+                continue
+            formula_metadata = formula.get("metadata") or {}
+            proof_facts = (
+                list(formula_metadata.get("teaching_proof_facts") or ())
+                if isinstance(formula_metadata, Mapping)
+                else []
+            )
+            proof_bundle = (
+                formula_metadata.get("ddar_proof_bundle")
+                if isinstance(formula_metadata, Mapping)
+                else None
+            )
+            proof_status = (
+                str(formula_metadata.get("teaching_proof_status") or "")
+                if isinstance(formula_metadata, Mapping)
+                else ""
+            )
+            if not proof_status:
+                proof_status = (
+                    "numerical_checked"
+                    if has_numerical_check(proof_bundle)
+                    else "ddar_complete"
+                    if isinstance(proof_bundle, Mapping) and proof_bundle.get("complete")
+                    else "unverified"
+            )
+            prove_goal = "prove " + statement
+            relation_goal = ""
+            tokens = statement.split()
+            variant = int(formula_metadata.get("variant") or 1) if isinstance(formula_metadata, Mapping) else 1
+            if formula_name in {"global_simtri", "global_simtrir"} and len(tokens) == 7:
+                a, b, c, d, e, f = tokens[1:7]
+                # Keep the consequence in the public prove grammar rather
+                # than exposing a private formula ID such as
+                # ``derive global_simtri:...``.  Variant 1 is AB/DE=BC/EF;
+                # variant 2 is BC/EF=CA/FD.
+                ratio_args = (
+                    (a, b, d, e, b, c, e, f)
+                    if variant == 1
+                    else (b, c, e, f, c, a, f, d)
+                )
+                relation_goal = "prove eqratio " + " ".join(ratio_args)
+            elif formula_name in {"global_contri", "global_contrir"} and len(tokens) == 7:
+                a, b, c, d, e, f = tokens[1:7]
+                congruence_args = (
+                    (a, b, d, e)
+                    if variant == 1
+                    else (b, c, e, f)
+                    if variant == 2
+                    else (c, a, f, d)
+                )
+                relation_goal = "prove cong " + " ".join(congruence_args)
+            if not relation_goal:
+                continue
+            relation_statement = relation_goal.removeprefix("prove ")
+            if premise_key(relation_statement) in explicit_premises:
+                # A DSL premise is already available at teaching depth zero.
+                # Do not replace it by the longer route "prove triangles
+                # congruent -> recover the same side equality" merely because
+                # the equation bundle also contains a global_contri formula.
+                continue
+            proof_formula = {
+                "formula_id": "teaching_structural_proof:" + statement,
+                "formula_name": "structural_triangle_proof",
+                "formula_domain": "structural",
+                "equation": statement,
+                "symbols": [],
+                "input_symbols": [],
+                "source_statements": [statement],
+                "structural_dependencies": [statement.split()[0]],
+                "metadata": {
+                    "proof_facts": proof_facts,
+                    "teaching_proof_status": proof_status,
+                    "triangle_relation": statement,
+                },
+            }
+            relation_formula = dict(formula)
+            relation_metadata = dict(relation_formula.get("metadata") or {})
+            relation_metadata.update({
+                "teaching_relation_node": True,
+                "teaching_proof_goal": prove_goal,
+                "teaching_proof_status": proof_status,
+                "teaching_relation_statement": relation_goal.removeprefix("prove "),
+            })
+            relation_formula["metadata"] = relation_metadata
+            relation_formula["input_symbols"] = []
+            steps.setdefault(prove_goal, {
+                "dependencies": (),
+                "core_formula": proof_formula,
+                "kind": "structural_prove",
+            })
+            steps.setdefault(relation_goal, {
+                "dependencies": (prove_goal,),
+                "core_formula": relation_formula,
+                "kind": "structural_relation_prove",
+            })
+            dependencies.append(relation_goal)
+        return _final_unique_chain(dependencies), steps
+
+    def materialized_joint_system_step(
+        certificate: Mapping[str, Any],
+    ) -> tuple[str, Mapping[str, Any]] | None:
+        """Recover a teaching edge for a jointly solved base capability.
+
+        Older closure events can legitimately have no ``semantic_steps``:
+        their target was obtained by solving several equations at once, so
+        there is no honest single-output sequence to persist.  The compact
+        certificate already records the equation bundle and separates true
+        computed inputs from variables eliminated inside the system.  Turn
+        that certificate into one explicit hyperedge instead of leaving an
+        empty paragraph in the final reasoning text.
+        """
+
+        dependency = certificate.get("semantic_dependency_certificate")
+        if not isinstance(dependency, Mapping):
+            return None
+        if str(dependency.get("status") or "") != "verified":
+            return None
+        internal_symbols = tuple(
+            str(symbol)
+            for symbol in dependency.get("joint_internal_symbols") or ()
+            if str(symbol)
+        )
+        # A multi-formula certificate without an eliminated internal unknown
+        # can still be a sequence of ordinary formula applications.  Only
+        # collapse genuinely coupled systems into this teaching event.
+        if not internal_symbols:
+            return None
+
+        goal = str(certificate.get("compute_goal") or "")
+        target_symbol = str(certificate.get("target_symbol") or "")
+        event = certificate.get("event")
+        bundle = [
+            dict(item)
+            for item in certificate.get("teaching_formula_bundle") or ()
+            if isinstance(item, Mapping) and str(item.get("formula_name") or "")
+        ]
+        if not bundle and isinstance(event, Mapping):
+            bundle = [
+                dict(item)
+                for item in event.get("presentation_evidence") or ()
+                if isinstance(item, Mapping)
+                and str(item.get("formula_name") or "")
+                not in {"", "minimal_equation_system", "length_affine_linearization"}
+            ]
+        if not goal or not target_symbol or len(bundle) < 2:
+            return None
+
+        required_symbols = tuple(
+            str(symbol)
+            for symbol in dependency.get("required_computed_symbols") or ()
+            if str(symbol) and str(symbol) != target_symbol
+        )
+        dependencies = tuple(
+            goal_text
+            for symbol in required_symbols
+            for goal_text in [_final_goal_from_symbol(symbol, {})]
+            if goal_text and goal_text != goal
+        )
+        structural_dependencies, extra_steps = structural_steps(bundle)
+        for step_goal, step in extra_steps.items():
+            result.setdefault(step_goal, step)
+
+        source_equations = list(dict.fromkeys(
+            str(item.get("equation") or "")
+            for item in bundle
+            if str(item.get("equation") or "")
+        ))
+        source_statements = list(dict.fromkeys(
+            str(statement)
+            for item in bundle
+            for statement in item.get("source_statements") or ()
+            if str(statement)
+        ))
+        semantic_symbols = list(dict.fromkeys((
+            *[
+                str(symbol)
+                for symbol in dependency.get("semantic_symbols") or ()
+                if str(symbol)
+            ],
+            *required_symbols,
+            *internal_symbols,
+            target_symbol,
+        )))
+        event_id = (
+            str(event.get("event_id") or "")
+            if isinstance(event, Mapping)
+            else str(certificate.get("event_id") or "")
+        )
+        formula = {
+            "formula_id": f"minimal_equation_system:teaching:{target_symbol}",
+            "formula_name": "minimal_equation_system",
+            "formula_domain": "length",
+            # The source system, rather than a solver-reduced residual, is
+            # authoritative for teaching.  Keep the display equations in
+            # metadata and let the renderer state the elimination explicitly.
+            "equation": "",
+            "symbols": semantic_symbols,
+            "semantic_required_symbols": list(required_symbols),
+            "input_symbols": list(required_symbols),
+            "solve_for": target_symbol,
+            "source_statements": source_statements,
+            "structural_dependencies": ["joint_equation_system"],
+            "metadata": {
+                "equation_kind": "minimal_equation_system",
+                "source_equations": source_equations,
+                "source_formula_ids": [
+                    str(item.get("formula_id") or "")
+                    for item in bundle
+                    if str(item.get("formula_id") or "")
+                ],
+                "component_formulas": bundle,
+                "eliminated_symbols": list(internal_symbols),
+                "premise_symbols": [
+                    str(symbol)
+                    for symbol in dependency.get("premise_symbols") or ()
+                    if str(symbol)
+                ],
+                "target_symbol": target_symbol,
+                "semantic_origin": "joint_base_direct_certificate",
+            },
+        }
+        return goal, {
+            "dependencies": tuple(_final_unique_chain((*structural_dependencies, *dependencies))),
+            "core_formula": formula,
+            "kind": "materialized_joint_equation_system",
+            "source_event_id": event_id or None,
+        }
+
+    def materialized_single_formula_step(
+        certificate: Mapping[str, Any],
+    ) -> tuple[str, Mapping[str, Any]] | None:
+        """Recover an ordinary one-output edge from a compact certificate.
+
+        A ``requires_materialized_inputs`` event does not necessarily carry
+        ``semantic_steps``.  When its verified certificate contains exactly
+        one formula and no jointly eliminated unknown, it is nevertheless an
+        ordinary directed application.  Dropping that edge made the final
+        graph skip e.g. ``AB -> BD`` and later reconstruct ``BD`` backwards
+        from ``AD`` with Pythagoras.
+        """
+
+        dependency = certificate.get("semantic_dependency_certificate")
+        if not isinstance(dependency, Mapping):
+            return None
+        if str(dependency.get("status") or "") != "verified":
+            return None
+        if any(
+            str(symbol)
+            for symbol in dependency.get("joint_internal_symbols") or ()
+        ):
+            return None
+
+        goal = str(certificate.get("compute_goal") or "")
+        target_symbol = str(certificate.get("target_symbol") or "")
+        bundle = [
+            dict(item)
+            for item in certificate.get("teaching_formula_bundle") or ()
+            if isinstance(item, Mapping)
+            and str(item.get("formula_name") or "")
+            not in {"", "minimal_equation_system", "length_affine_linearization"}
+        ]
+        teaching_formula = certificate.get("teaching_formula")
+        if not bundle and isinstance(teaching_formula, Mapping):
+            bundle = [dict(teaching_formula)]
+        if not goal or not target_symbol or len(bundle) != 1:
+            return None
+
+        required_symbols = tuple(
+            str(symbol)
+            for symbol in dependency.get("required_computed_symbols") or ()
+            if str(symbol) and str(symbol) != target_symbol
+        )
+        dependencies = tuple(
+            dependency_goal
+            for symbol in required_symbols
+            for dependency_goal in [_final_goal_from_symbol(symbol, {})]
+            if dependency_goal and dependency_goal != goal
+        )
+        if len(dependencies) != len(required_symbols):
+            return None
+
+        formula = dict(bundle[0])
+        formula_symbols = {
+            str(symbol) for symbol in formula.get("symbols") or () if str(symbol)
+        }
+        formula_equation = str(formula.get("equation") or "")
+        if target_symbol not in formula_symbols and target_symbol not in formula_equation:
+            # Never turn an event-adjacent formula into a differently named
+            # output merely by overwriting ``solve_for``.  The former CD
+            # node backed by AD=BC and analogous radius/constant cases came
+            # from exactly this unsafe projection.
+            return None
+        formula["input_symbols"] = list(required_symbols)
+        formula["semantic_required_symbols"] = list(required_symbols)
+        formula["solve_for"] = target_symbol
+        formula_metadata = dict(formula.get("metadata") or {})
+        formula_metadata["semantic_origin"] = (
+            str(formula_metadata.get("semantic_origin") or "")
+            or "materialized_single_formula_certificate"
+        )
+        formula_metadata["materialized_single_formula_certificate"] = True
+        formula["metadata"] = formula_metadata
+        event = certificate.get("event")
+        event_id = (
+            str(event.get("event_id") or "")
+            if isinstance(event, Mapping)
+            else str(certificate.get("event_id") or "")
+        )
+        return goal, {
+            "dependencies": tuple(_final_unique_chain(dependencies)),
+            "core_formula": formula,
+            "kind": "materialized_single_formula_application",
+            "source_event_id": event_id or None,
+        }
+
+    for certificate in debug.get("base_direct_certificates") or ():
+        if not isinstance(certificate, Mapping):
+            continue
+        if str(certificate.get("replay_scope") or "") != "original_dsl_single_goal":
+            continue
+        goal = str(certificate.get("compute_goal") or "")
+        target_symbol = str(certificate.get("target_symbol") or "")
+        bundle = [
+            dict(item)
+            for item in certificate.get("teaching_formula_bundle") or ()
+            if isinstance(item, Mapping)
+        ]
+        formula = certificate.get("teaching_formula")
+        certificate_event = certificate.get("event")
+        certificate_event_id = (
+            str(certificate_event.get("event_id") or "")
+            if isinstance(certificate_event, Mapping)
+            else ""
+        )
+        if not bundle and isinstance(formula, Mapping):
+            bundle = [dict(formula)]
+        if not bundle:
+            event = certificate.get("event")
+            if isinstance(event, Mapping):
+                bundle = [
+                    dict(item)
+                    for item in event.get("presentation_evidence") or ()
+                    if isinstance(item, Mapping)
+                    and str(item.get("formula_name") or "")
+                    not in {"", "minimal_equation_system", "length_affine_linearization"}
+                ]
+        if not goal or not target_symbol or not bundle:
+            continue
+
+        formula = dict(bundle[0])
+        structural_dependencies, extra_steps = structural_steps(bundle)
+        for step_goal, step in extra_steps.items():
+            result.setdefault(step_goal, step)
+        if len(bundle) > 1:
+            formula = {
+                "formula_id": "teaching_equation_system:" + target_symbol,
+                "formula_name": "teaching_equation_system",
+                "formula_domain": "length",
+                "equation": " ; ".join(
+                    str(item.get("equation") or "") for item in bundle if item.get("equation")
+                ),
+                "symbols": list(dict.fromkeys(
+                    str(symbol) for item in bundle for symbol in item.get("symbols") or () if str(symbol)
+                )),
+                "input_symbols": [],
+                "source_statements": list(dict.fromkeys(
+                    str(statement) for item in bundle for statement in item.get("source_statements") or () if str(statement)
+                )),
+                "structural_dependencies": ["joint_equation_system"],
+                "metadata": {"component_formulas": bundle},
+            }
+
+        dependencies: list[str] = []
+        for symbol in formula.get("symbols") or ():
+            name = str(symbol)
+            if not name or name == target_symbol:
+                continue
+            parts = name.split("__")
+            if len(parts) != 4 or parts[0] not in {"SIN", "COS", "TAN"}:
+                continue
+            angle_symbol = "ANG3__" + "__".join(parts[1:])
+            if angle_symbol not in direct_angle_symbols:
+                continue
+            trig_goal = parts[0].lower() + "_compute " + " ".join(parts[1:])
+            angle_goal = "angle3_compute " + " ".join(parts[1:])
+            dependencies.append(trig_goal)
+            result.setdefault(
+                trig_goal,
+                {
+                    "dependencies": (),
+                    "core_formula": {
+                        "formula_id": f"angle_to_trig:teaching:{name}",
+                        "formula_name": "angle_to_trig",
+                        "formula_domain": "trig",
+                        "equation": f"Eq({name}, {parts[0].lower()}(pi*{angle_symbol}))",
+                        "symbols": [angle_symbol, name],
+                        "source_statements": [],
+                        "structural_dependencies": [],
+                        "metadata": {
+                            "input_angle_goal": angle_goal,
+                            "semantic_origin": "explicit_cross_domain_materialization",
+                        },
+                    },
+                    "kind": "deterministic_teaching_bridge",
+                },
+            )
+        result.setdefault(
+            goal,
+            {
+                "dependencies": tuple(_final_unique_chain((*structural_dependencies, *dependencies))),
+                "core_formula": dict(formula),
+                "kind": "base_direct_formula_application",
+                # Preserve the exact event that supplied this direct
+                # certificate.  Without it, rendering later selects an
+                # arbitrary closure event for the same goal and can borrow a
+                # numerically equivalent but pedagogically reversed route.
+                "source_event_id": certificate_event_id or None,
+            },
+        )
+
+    # A certificate that needs an already materialized value is still a
+    # perfectly valid teaching route; it is simply not a one-action leaf.
+    # Expand the closure event's audited semantic steps instead of dropping
+    # it and later falling back to an unquantified DDAR equality such as
+    # ``AO = BO``.  For example, the event can record
+    # ``AC, cos∠BAC -> AB -> AO``.  Both AB and AO must be visible nodes in
+    # the teaching chain.
+    for certificate in debug.get("base_direct_certificates") or ():
+        if not isinstance(certificate, Mapping):
+            continue
+        if str(certificate.get("replay_scope") or "") != "requires_materialized_inputs":
+            continue
+        goal = str(certificate.get("compute_goal") or "")
+        target_symbol = str(certificate.get("target_symbol") or "")
+        event = certificate.get("event")
+        if not isinstance(event, Mapping):
+            continue
+        joint_step = materialized_joint_system_step(certificate)
+        if joint_step is not None:
+            joint_goal, step = joint_step
+            result.setdefault(joint_goal, step)
+            continue
+        single_step = materialized_single_formula_step(certificate)
+        if single_step is not None:
+            single_goal, step = single_step
+            result.setdefault(single_goal, step)
+            continue
+        semantic_steps = [
+            dict(step)
+            for step in event.get("semantic_steps") or ()
+            if isinstance(step, Mapping)
+        ]
+        if not goal or not target_symbol or not semantic_steps:
+            continue
+        event_id = str(event.get("event_id") or certificate.get("event_id") or "")
+        evidence_by_formula_id = {
+            str(item.get("formula_id") or ""): item
+            for item in event.get("presentation_evidence") or ()
+            if isinstance(item, Mapping) and item.get("formula_id")
+        }
+
+        for semantic_step in semantic_steps:
+            output_symbol = str(semantic_step.get("output_symbol") or "")
+            output_goal = _final_goal_from_symbol(output_symbol, {}) or ""
+            if not output_goal:
+                continue
+            input_symbols = tuple(
+                str(symbol)
+                for symbol in semantic_step.get("input_symbols") or ()
+                if str(symbol) and str(symbol) != output_symbol
+            )
+            formula_id = str(semantic_step.get("formula_id") or "")
+            formula_name = str(semantic_step.get("formula_name") or "")
+            source_formula = evidence_by_formula_id.get(formula_id)
+            formula = dict(source_formula) if isinstance(source_formula, Mapping) else {
+                "formula_id": formula_id or f"semantic_step:{output_symbol}",
+                "formula_name": formula_name or "semantic_step",
+                "formula_domain": (
+                    "length" if output_goal.startswith("lcompute ")
+                    else "trig" if _final_is_trig_goal(output_goal)
+                    else "angle3" if _final_is_angle_goal(output_goal)
+                    else "area" if output_goal.startswith("scompute ")
+                    else "unknown"
+                ),
+                "equation": str(semantic_step.get("equation") or ""),
+                "source_statements": list(semantic_step.get("source_statements") or ()),
+                "structural_dependencies": [],
+                "metadata": {
+                    "semantic_origin": formula_name or "semantic_step",
+                    "semantic_step_kind": str(semantic_step.get("kind") or ""),
+                },
+            }
+            formula["input_symbols"] = list(input_symbols)
+            formula["symbols"] = list(dict.fromkeys((
+                *[str(symbol) for symbol in formula.get("symbols") or () if str(symbol)],
+                *input_symbols,
+                output_symbol,
+            )))
+            formula["solve_for"] = output_symbol
+
+            dependencies: list[str] = []
+            for input_symbol in input_symbols:
+                input_goal = _final_goal_from_symbol(input_symbol, {})
+                if not input_goal:
+                    continue
+                dependencies.append(input_goal)
+                parts = input_symbol.split("__")
+                if len(parts) != 4 or parts[0] not in {"SIN", "COS", "TAN"}:
+                    continue
+                angle_symbol = "ANG3__" + "__".join(parts[1:])
+                if angle_symbol not in direct_angle_symbols:
+                    continue
+                trig_kind = parts[0].lower()
+                angle_goal = f"angle3_compute {' '.join(parts[1:])}"
+                result.setdefault(
+                    input_goal,
+                    {
+                        "dependencies": (),
+                        "core_formula": {
+                            "formula_id": f"angle_to_trig:teaching:{input_symbol}",
+                            "formula_name": "angle_to_trig",
+                            "formula_domain": "trig",
+                            "equation": f"Eq({input_symbol}, {trig_kind}(pi*{angle_symbol}))",
+                            "symbols": [angle_symbol, input_symbol],
+                            "input_symbols": [angle_symbol],
+                            "source_statements": [],
+                            "structural_dependencies": [],
+                            "metadata": {
+                                "input_angle_goal": angle_goal,
+                                "semantic_origin": "explicit_cross_domain_materialization",
+                            },
+                        },
+                        "kind": "deterministic_teaching_bridge",
+                    },
+                )
+            result.setdefault(
+                output_goal,
+                {
+                    "dependencies": tuple(_final_unique_chain(dependencies)),
+                    "core_formula": formula,
+                    "kind": "materialized_semantic_formula_application",
+                    "source_event_id": event_id or None,
+                },
+            )
+    return result
+
+
+def _joint_midpoint_cosine_teaching_steps(
+    record: Mapping[str, Any],
+) -> dict[str, Mapping[str, Any]]:
+    """Return the certified AB/AE joint solve used by rhombus midpoint data.
+
+    The cosine-law equation contains both AB and AE.  In the specific
+    rhombus + midpoint + BE=sqrt(3) + 60-degree configuration it is a
+    two-output system, not a pair of independent formula applications.  The
+    reasoning renderer already has a dedicated, equation-preserving template
+    for this system; exposing the same boundary in the DAG prevents the
+    artificial AB -> AE -> AD -> BC -> AB cycle created by a naïve symbol
+    expansion.
+    """
+
+    raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+    construction = str(
+        record.get("construction_dsl")
+        or (raw.get("construction_dsl") if isinstance(raw, Mapping) else "")
+        or ""
+    )
+    statements: list[list[str]] = []
+    for clause in construction.split(";"):
+        tokens = clause.strip().lower().split()
+        if tokens[:1] == ["assume"]:
+            tokens = tokens[1:]
+        if tokens:
+            statements.append(tokens)
+
+    for shape in statements:
+        if len(shape) != 6 or shape[:2] != ["shape", "rhombus"]:
+            continue
+        first, second, _third, fourth = shape[2:]
+        midpoint = next(
+            (
+                item[1]
+                for item in statements
+                if len(item) == 4
+                and item[0] == "midp"
+                and item[1] not in {first, fourth}
+                and {item[2], item[3]} == {first, fourth}
+            ),
+            "",
+        )
+        if not midpoint:
+            continue
+        has_known_side = any(
+            len(item) == 4
+            and item[0] == "lconst"
+            and {item[1], item[2]} == {second, midpoint}
+            and item[3].replace(" ", "") == "sqrt(3)"
+            for item in statements
+        )
+        has_opposite_angle = any(
+            len(item) == 5
+            and item[0] in {"angle3_const", "angle3_value"}
+            and tuple(item[1:4]) in {
+                (second, _third, fourth),
+                (fourth, _third, second),
+            }
+            and item[4] == "1pi/3"
+            for item in statements
+        )
+        if not has_known_side or not has_opposite_angle:
+            continue
+        base_goal = f"lcompute {first} {second}"
+        half_goal = f"lcompute {first} {midpoint}"
+        trig_goal = f"cos_compute {second} {first} {midpoint}"
+        angle_goal = f"angle3_compute {second} {first} {midpoint}"
+        base_symbol = _final_symbol_for_goal(base_goal)
+        half_symbol = _final_symbol_for_goal(half_goal)
+        known_symbol = _final_symbol_for_goal(f"lcompute {second} {midpoint}")
+        trig_symbol = _final_symbol_for_goal(trig_goal)
+        formula = {
+            "formula_id": f"joint_midpoint_cosine:{first}:{second}:{midpoint}",
+            "formula_name": "law_of_cosines",
+            "formula_domain": "cross_domain",
+            "equation": (
+                f"Eq({known_symbol}**2, {base_symbol}**2 + {half_symbol}**2 "
+                f"- 2*{base_symbol}*{half_symbol}*{trig_symbol})"
+            ),
+            "symbols": [base_symbol, half_symbol, known_symbol, trig_symbol],
+            "semantic_required_symbols": [half_symbol, known_symbol, trig_symbol],
+            "input_symbols": [trig_symbol],
+            "source_statements": [
+                f"shape rhombus {first} {second} {_third} {fourth}",
+                f"midp {midpoint} {first} {fourth}",
+                f"lconst {second} {midpoint} sqrt(3)",
+                f"angle3_const {second} {_third} {fourth} 1pi/3",
+            ],
+            "structural_dependencies": ["rhombus_side_equality", "midpoint"],
+            "metadata": {
+                "teaching_joint_system": "midpoint_cosine",
+                "co_output_goals": [base_goal, half_goal],
+                "input_angle_goal": angle_goal,
+            },
+        }
+        return {
+            angle_goal: {
+                "dependencies": (),
+                "core_formula": {
+                    "formula_id": f"rhombus_midpoint_angle:{second}:{first}:{midpoint}",
+                    "formula_name": "angle3_topology",
+                    "formula_domain": "angle3",
+                    "equation": f"Eq({_final_symbol_for_goal(angle_goal)}, 1/3)",
+                    "symbols": [_final_symbol_for_goal(angle_goal)],
+                    "semantic_required_symbols": [],
+                    "input_symbols": [],
+                    "source_statements": [
+                        f"shape rhombus {first} {second} {_third} {fourth}",
+                        f"midp {midpoint} {first} {fourth}",
+                        f"angle3_const {second} {_third} {fourth} 1pi/3",
+                    ],
+                    "metadata": {
+                        "semantic_origin": "rhombus_midpoint_opposite_angle",
+                        "input_angle_goal": f"angle3_compute {second} {_third} {fourth}",
+                    },
+                },
+                "kind": "construction_angle_formula_application",
+            },
+            trig_goal: {
+                "dependencies": (angle_goal,),
+                "core_formula": {
+                    "formula_id": f"angle_to_trig:joint:{trig_symbol}",
+                    "formula_name": "angle_to_trig",
+                    "formula_domain": "trig",
+                    "equation": f"Eq({trig_symbol}, cos(pi*{_final_symbol_for_goal(angle_goal)}))",
+                    "symbols": [_final_symbol_for_goal(angle_goal), trig_symbol],
+                    "semantic_required_symbols": [_final_symbol_for_goal(angle_goal)],
+                    "input_symbols": [_final_symbol_for_goal(angle_goal)],
+                    "source_statements": [],
+                    "metadata": {"input_angle_goal": angle_goal},
+                },
+                "kind": "deterministic_teaching_bridge",
+            },
+            base_goal: {
+                "dependencies": (trig_goal,),
+                "core_formula": formula,
+                "kind": "joint_midpoint_cosine_system",
+            },
+            half_goal: {
+                "dependencies": (base_goal,),
+                "core_formula": {
+                    "formula_id": f"midpoint_half:joint:{half_symbol}",
+                    "formula_name": "length_affine",
+                    "formula_domain": "length",
+                    "equation": f"Eq({half_symbol}, {base_symbol}/2)",
+                    "symbols": [base_symbol, half_symbol],
+                    "semantic_required_symbols": [base_symbol],
+                    "input_symbols": [base_symbol],
+                    "source_statements": [f"midp {midpoint} {first} {fourth}"],
+                    "metadata": {
+                        "teaching_joint_system": "midpoint_cosine_follower",
+                        "co_output_goals": [base_goal, half_goal],
+                    },
+                },
+                "kind": "joint_midpoint_cosine_follower",
+            },
+        }
+    return {}
+
+
+def _final_lifted_trig_angle_step(
+    step: Mapping[str, Any],
+    *,
+    output_goal: str,
+    construction_dsl: str,
+) -> dict[str, Any] | None:
+    """Split a trig-valued theorem from its special-angle representation lift.
+
+    Candidate canonicalization can expose ``angle3_compute`` as the public A
+    while the selected formula still solves ``SIN/COS/TAN``.  Those are not
+    one inference: first the geometric theorem computes the trig value, then
+    the special-value bridge converts it to an angle.  Return both directed
+    teaching edges so export never hangs the theorem formula directly on the
+    angle node.
+    """
+
+    if not output_goal.startswith("angle3_compute "):
+        return None
+    formula = step.get("core_formula")
+    if not isinstance(formula, Mapping):
+        return None
+
+    trig_goal = str(step.get("pre_lift_a_goal") or "")
+    trig_symbol = str(step.get("a_symbol") or "")
+    if not _final_is_trig_goal(trig_goal):
+        trig_goal = _final_goal_from_symbol(trig_symbol, {}) or ""
+    if not _final_is_trig_goal(trig_goal):
+        output_key = _final_angle_key(output_goal)
+        trig_symbol = next(
+            (
+                str(symbol)
+                for symbol in formula.get("symbols") or ()
+                if str(symbol).split("__", 1)[0] in {"SIN", "COS", "TAN"}
+                and _final_angle_key_from_symbol(str(symbol)) == output_key
+            ),
+            "",
+        )
+        trig_goal = _final_goal_from_symbol(trig_symbol, {}) or ""
+    if (
+        not _final_is_trig_goal(trig_goal)
+        or _final_angle_key(trig_goal) != _final_angle_key(output_goal)
+    ):
+        return None
+    trig_symbol = _final_symbol_for_goal(trig_goal) or trig_symbol
+    angle_symbol = _final_symbol_for_goal(output_goal) or ""
+    if not trig_symbol or not angle_symbol:
+        return None
+    formula_name = str(formula.get("formula_name") or "")
+    if formula_name in {"trig_to_angle3", "angle_to_trig"}:
+        return None
+
+    theorem_dependencies, theorem_formula = _final_formula_semantic_dependencies(
+        formula,
+        output_goal=trig_goal,
+        construction_dsl=construction_dsl,
+    )
+    theorem_metadata = dict(theorem_formula.get("metadata") or {})
+    theorem_metadata.update(
+        {
+            "teaching_output_goal": trig_goal,
+            "lifted_public_goal": output_goal,
+            "semantic_origin": "pre_lift_trig_computation",
+        }
+    )
+    theorem_formula["metadata"] = theorem_metadata
+    theorem_formula["solve_for"] = trig_symbol
+
+    trig_kind = trig_goal.split()[0].split("_", 1)[0]
+    bridge_formula = {
+        "formula_id": f"trig_to_angle3:{trig_kind}",
+        "formula_name": "trig_to_angle3",
+        "formula_domain": "angle3",
+        "equation": (
+            f"Eq({angle_symbol}, {trig_kind}_inverse({trig_symbol})/pi)"
+        ),
+        "symbols": [trig_symbol, angle_symbol],
+        "semantic_required_symbols": [trig_symbol],
+        "input_symbols": [trig_symbol],
+        "solve_for": angle_symbol,
+        "source_statements": [],
+        "structural_dependencies": ["runtime_trig_bridge"],
+        "metadata": {
+            "bridge": "trig_to_angle3",
+            "trig_kind": trig_kind,
+            "input_trig_goal": trig_goal,
+            "output_angle_goal": output_goal,
+            "semantic_origin": "candidate_representation_lift",
+        },
+    }
+    return {
+        "trig_goal": trig_goal,
+        "theorem_dependencies": theorem_dependencies,
+        "theorem_formula": theorem_formula,
+        "angle_goal": output_goal,
+        "bridge_formula": bridge_formula,
+    }
+
+
+def _final_record_lifted_trig_angle_step(
+    record: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    target_goal = str(record.get("a_goal") or "")
+    raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+    plan = debug.get("state_tree_plan") if isinstance(debug, Mapping) else None
+    if not target_goal.startswith("angle3_compute ") or not isinstance(plan, Mapping):
+        return None
+    construction_dsl = str(
+        record.get("construction_dsl")
+        or (raw.get("construction_dsl") if isinstance(raw, Mapping) else "")
+        or ""
+    )
+    for field_name in ("teaching_steps", "expanded_steps", "steps"):
+        for step in reversed(tuple(plan.get(field_name) or ())):
+            if not isinstance(step, Mapping):
+                continue
+            step_goal = str(step.get("a_goal") or "")
+            represented_goal = str(
+                (step.get("representation_lift") or {}).get("output_angle_goal")
+                if isinstance(step.get("representation_lift"), Mapping)
+                else ""
+            )
+            if step_goal not in {target_goal, represented_goal} and not _final_is_trig_goal(step_goal):
+                continue
+            result = _final_lifted_trig_angle_step(
+                step,
+                output_goal=target_goal,
+                construction_dsl=construction_dsl,
+            )
+            if result is not None:
+                return result
+    return None
+
+
+def _declared_shape_side_teaching_certificate(
+    record: Mapping[str, Any],
+) -> tuple[tuple[str, ...], Mapping[str, Any]] | None:
+    """Use a declared quadrilateral side property as one teaching action.
+
+    Shape declarations are DSL macros: their immediate side equalities do not
+    require a separate DDAR proof node.  Prefer this direct, target-containing
+    relation over a later ratio-chasing residual or an unrelated congruence
+    consequence.  Nontrivial structural facts discovered by DDAR are handled
+    separately by the reasoning-graph expander.
+    """
+
+    target_goal = str(record.get("a_goal") or "")
+    target_tokens = _final_goal_tokens(target_goal)
+    if len(target_tokens) != 3 or target_tokens[0] != "lcompute":
+        return None
+    raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+    # A direct one-goal replay certificate is normally the strongest possible
+    # boundary.  Keep track of it here, but decide only after the declared
+    # shape source side is known: when that source side is an explicit length
+    # constant, the shape macro is both simpler and incapable of creating a
+    # mutual BC <-> AD dependency.  This lets a rectangle's AB=CD beat an
+    # unnecessarily expanded congruence certificate.
+    has_direct_single_goal_certificate = isinstance(debug, Mapping) and any(
+        isinstance(item, Mapping)
+        and str(item.get("compute_goal") or "") == target_goal
+        and str(item.get("replay_scope") or "") == "original_dsl_single_goal"
+        for item in debug.get("base_direct_certificates") or ()
+    )
+    construction = str(
+        record.get("construction_dsl")
+        or (raw.get("construction_dsl") if isinstance(raw, Mapping) else "")
+        or ""
+    )
+
+    def segment(first: str, second: str) -> tuple[str, str]:
+        return tuple(sorted((first.casefold(), second.casefold())))
+
+    target_segment = segment(target_tokens[1], target_tokens[2])
+    explicit_segments: set[tuple[str, str]] = set()
+    shape_rows: list[tuple[str, tuple[str, str, str, str], str]] = []
+    for clause in re.split(r"[;\n]+", construction):
+        tokens = clause.strip().split()
+        if tokens[:1] == ["assume"]:
+            tokens = tokens[1:]
+        if len(tokens) == 4 and tokens[0].casefold() == "lconst":
+            explicit_segments.add(segment(tokens[1], tokens[2]))
+        if (
+            len(tokens) == 6
+            and tokens[0].casefold() == "shape"
+            and tokens[1].casefold() in {"parallelogram", "rectangle", "rhombus", "square"}
+        ):
+            shape_rows.append((tokens[1].casefold(), tuple(tokens[2:6]), " ".join(tokens)))
+
+    for shape, points, statement in shape_rows:
+        a, b, c, d = points
+        side_pairs = [
+            (segment(a, b), segment(c, d)),
+            (segment(b, c), segment(d, a)),
+        ]
+        if shape in {"rhombus", "square"}:
+            sides = [segment(a, b), segment(b, c), segment(c, d), segment(d, a)]
+            side_pairs = [
+                (left, right)
+                for left in sides
+                for right in sides
+                if left != right
+            ]
+        for left, right in side_pairs:
+            if target_segment == left:
+                source_segment = right
+            elif target_segment == right:
+                source_segment = left
+            else:
+                continue
+            if (
+                has_direct_single_goal_certificate
+                and source_segment not in explicit_segments
+            ):
+                # With no explicit value on the opposite side, replacing the
+                # replay certificate could introduce a reciprocal dependency.
+                return None
+            source_goal = "lcompute " + " ".join(source_segment)
+            dependencies = () if source_segment in explicit_segments else (source_goal,)
+            target_symbol = "LEN__" + "__".join(target_segment)
+            source_symbol = "LEN__" + "__".join(source_segment)
+            return dependencies, {
+                "formula_id": f"shape_side_equality:{shape}:{source_symbol}:{target_symbol}",
+                "formula_name": "length_affine",
+                "formula_domain": "length",
+                "equation": f"Eq({source_symbol} - {target_symbol}, 0)",
+                "symbols": [source_symbol, target_symbol],
+                "input_symbols": [] if not dependencies else [source_symbol],
+                "semantic_required_symbols": [] if not dependencies else [source_symbol],
+                "solve_for": target_symbol,
+                "source_statements": [statement],
+                "structural_dependencies": ["shape"],
+                "metadata": {
+                    "semantic_origin": "shape_side_equality",
+                    "declared_shape": shape,
+                },
+            }
+    return None
+
+
+def _declared_shape_explicit_teaching_steps(
+    record: Mapping[str, Any],
+) -> dict[str, Mapping[str, Any]]:
+    """Materialize all selected/base side goals covered by a shape macro."""
+
+    raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+    goals = [str(record.get("a_goal") or "")]
+    if isinstance(debug, Mapping):
+        goals.extend(
+            str(item.get("compute_goal") or "")
+            for item in debug.get("base_direct_certificates") or ()
+            if isinstance(item, Mapping)
+        )
+    result: dict[str, Mapping[str, Any]] = {}
+    for goal in _final_unique_chain(goals):
+        candidate_record = dict(record)
+        candidate_record["a_goal"] = goal
+        certificate = _declared_shape_side_teaching_certificate(candidate_record)
+        if certificate is None:
+            continue
+        dependencies, formula = certificate
+        result[goal] = {
+            "dependencies": dependencies,
+            "core_formula": dict(formula),
+            "kind": "declared_shape_macro_application",
+        }
+    return result
+
+
 def _final_semantic_teaching_certificate(
     record: Mapping[str, Any],
 ) -> tuple[tuple[str, ...], Mapping[str, Any] | None] | None:
@@ -4022,8 +5905,112 @@ def _final_semantic_teaching_certificate(
         debug = {}
     target_goal = str(record.get("a_goal") or "")
 
+    representation_lift = _final_record_lifted_trig_angle_step(record)
+    if representation_lift is not None:
+        return (
+            (str(representation_lift["trig_goal"]),),
+            dict(representation_lift["bridge_formula"]),
+        )
+
+    midpoint_shortcut = _midpoint_shortcut_teaching_certificate(record)
+    if midpoint_shortcut is not None:
+        return midpoint_shortcut
+
+    shape_side = _declared_shape_side_teaching_certificate(record)
+    if shape_side is not None:
+        return shape_side
+
+    # Prefer a verified one-formula direction for the selected target over a
+    # solver-compressed equation system.  The latter is useful for proving
+    # materializability, but it must not erase an acyclic sequence already
+    # present in the base capability audit (AB -> BD -> AD in geoqa_4501).
+    direct_certificates: list[
+        tuple[tuple[int, str], tuple[str, ...], Mapping[str, Any]]
+    ] = []
+    for certificate in debug.get("base_direct_certificates") or ():
+        if not isinstance(certificate, Mapping):
+            continue
+        if str(certificate.get("compute_goal") or "") != target_goal:
+            continue
+        if str(certificate.get("replay_scope") or "") != "requires_materialized_inputs":
+            continue
+        dependency = certificate.get("semantic_dependency_certificate")
+        if not isinstance(dependency, Mapping):
+            continue
+        if str(dependency.get("status") or "") != "verified":
+            continue
+        if any(
+            str(symbol)
+            for symbol in dependency.get("joint_internal_symbols") or ()
+        ):
+            continue
+        bundle = [
+            dict(item)
+            for item in certificate.get("teaching_formula_bundle") or ()
+            if isinstance(item, Mapping)
+            and str(item.get("formula_name") or "")
+            not in {"", "minimal_equation_system", "length_affine_linearization"}
+        ]
+        teaching_formula = certificate.get("teaching_formula")
+        if not bundle and isinstance(teaching_formula, Mapping):
+            bundle = [dict(teaching_formula)]
+        if len(bundle) != 1:
+            continue
+        target_symbol = str(certificate.get("target_symbol") or "")
+        required_symbols = tuple(
+            str(symbol)
+            for symbol in dependency.get("required_computed_symbols") or ()
+            if str(symbol) and str(symbol) != target_symbol
+        )
+        dependencies = tuple(
+            dependency_goal
+            for symbol in required_symbols
+            for dependency_goal in [_final_goal_from_symbol(symbol, {})]
+            if dependency_goal and dependency_goal != target_goal
+        )
+        if len(dependencies) != len(required_symbols):
+            continue
+        formula = dict(bundle[0])
+        formula_symbols = {
+            str(symbol) for symbol in formula.get("symbols") or () if str(symbol)
+        }
+        formula_equation = str(formula.get("equation") or "")
+        if target_symbol not in formula_symbols and target_symbol not in formula_equation:
+            continue
+        formula["input_symbols"] = list(required_symbols)
+        formula["semantic_required_symbols"] = list(required_symbols)
+        formula["solve_for"] = target_symbol
+        direct_certificates.append(
+            (
+                (len(dependencies), str(formula.get("formula_id") or "")),
+                tuple(_final_unique_chain(dependencies)),
+                formula,
+            )
+        )
+    if direct_certificates:
+        _rank, dependencies, formula = min(
+            direct_certificates, key=lambda item: item[0]
+        )
+        return dependencies, formula
+
     core_formula = debug.get("core_formula")
     metadata = core_formula.get("metadata") if isinstance(core_formula, Mapping) else None
+    if (
+        isinstance(core_formula, Mapping)
+        and isinstance(metadata, Mapping)
+        and str(metadata.get("equation_kind") or "") == "minimal_equation_system"
+    ):
+        leaf_goals = tuple(
+            str(goal)
+            for goal in metadata.get("leaf_subgoals") or ()
+            if str(goal) and str(goal) != target_goal
+        )
+        if leaf_goals:
+            # Keep the compressed system as the selected teaching formula.
+            # Its semantic steps are retained in metadata and rendered later;
+            # selecting the first formula step here would turn CD back into the
+            # unsupported one-line relation AC=CD.
+            return leaf_goals, dict(core_formula)
     semantic_steps = (
         metadata.get("teaching_semantic_steps")
         if isinstance(metadata, Mapping)
@@ -4137,6 +6124,7 @@ def _final_semantic_teaching_certificate(
         return None
 
     selected_core: Mapping[str, Any] | None = None
+    selected_core_step: Mapping[str, Any] | None = None
     plan = debug.get("state_tree_plan")
     if isinstance(plan, Mapping):
         for step in reversed(tuple(plan.get("expanded_steps") or plan.get("steps") or ())):
@@ -4145,6 +6133,7 @@ def _final_semantic_teaching_certificate(
             value = step.get("core_formula")
             if isinstance(value, Mapping):
                 selected_core = value
+                selected_core_step = step
             break
     if isinstance(selected_core, Mapping):
         formula_name = str(selected_core.get("formula_name") or "")
@@ -4174,6 +6163,31 @@ def _final_semantic_teaching_certificate(
             inputs = tuple(dict.fromkeys(inputs))
             if target_symbol and target_symbol in symbols:
                 return inputs, dict(selected_core)
+
+            # Legacy fallback only.  Normal lifted candidates are split by
+            # ``_final_record_lifted_trig_angle_step`` above into a theorem
+            # edge that outputs trig and a separate trig->angle bridge.
+            target_parts = target_symbol.split("__")
+            bridge_symbol = next(
+                (
+                    symbol
+                    for symbol in symbols
+                    if str(symbol).split("__", 1)[0] in {"SIN", "COS", "TAN"}
+                    and str(symbol).split("__")[1:] == target_parts[1:]
+                ),
+                None,
+            ) if len(target_parts) == 4 and target_parts[0] in {"ANG3", "ANGLE3"} else None
+            if bridge_symbol is not None and isinstance(selected_core_step, Mapping):
+                selected_b_goals = tuple(
+                    str(item)
+                    for item in selected_core_step.get("b_goals") or ()
+                    if str(item) and str(item) != target_goal
+                )
+                # Do not fuse the theorem into the angle root.  If an old
+                # artifact reaches this compatibility branch without enough
+                # information to construct the explicit bridge, leave it
+                # unresolved; the SFT representation-lift gate will reject it.
+                return None
 
     target_event = debug.get("target_event")
     if not isinstance(target_event, Mapping):
@@ -4277,6 +6291,94 @@ def _final_semantic_teaching_formula(
     return certificate[1] if certificate is not None else None
 
 
+def _final_formula_semantic_dependencies(
+    formula: Mapping[str, Any],
+    *,
+    output_goal: str,
+    construction_dsl: str,
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Expose the mathematical input boundary of one teaching formula.
+
+    A state-tree ``b_goals`` list is an execution/replay boundary.  Algebraic
+    elimination can make that list much smaller than the quantities occurring
+    in the formula that will be shown to a learner.  Virtual intermediate
+    nodes must therefore use the formula boundary, exactly like selected root
+    candidates do.  The compact execution boundary remains on the original
+    plan step for replay and diagnostics.
+
+    Explicit numeric facts are the sole exception: they are supplied by the
+    DSL and need not become artificial compute actions in every teaching
+    chain.  This applies to angle/trig constants as well as lengths.
+    """
+
+    annotated = dict(formula)
+    output_symbol = _final_symbol_for_goal(output_goal) or str(output_goal)
+    explicit_premise_symbols: set[str] = set()
+    for clause in str(construction_dsl or "").split(";"):
+        tokens = clause.strip().split()
+        if tokens[:1] == ["assume"]:
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        predicate, args = tokens[0].lower(), tokens[1:]
+        if predicate in {"lconst", "l2const"} and len(args) >= 2:
+            first, second = sorted((args[0].lower(), args[1].lower()))
+            explicit_premise_symbols.add(f"LEN__{first}__{second}")
+            # Formula symbols conventionally preserve point spelling.  Keep
+            # both orientations here, while the final graph continues to
+            # canonicalize segment goals where appropriate.
+            explicit_premise_symbols.update((
+                f"LEN__{args[0]}__{args[1]}",
+                f"LEN__{args[1]}__{args[0]}",
+            ))
+        elif predicate in {"angle3_const", "angle3_value"} and len(args) >= 3:
+            forward = "__".join(args[:3])
+            reverse = "__".join((args[2], args[1], args[0]))
+            explicit_premise_symbols.update(
+                {
+                    f"ANG3__{forward}",
+                    f"ANG3__{reverse}",
+                    f"ANGLE3__{forward}",
+                    f"ANGLE3__{reverse}",
+                }
+            )
+        elif predicate in {"sinconst", "cosconst", "tanconst"} and len(args) >= 3:
+            prefix = predicate[:-5].upper()
+            forward = "__".join(args[:3])
+            reverse = "__".join((args[2], args[1], args[0]))
+            explicit_premise_symbols.update(
+                {f"{prefix}__{forward}", f"{prefix}__{reverse}"}
+            )
+
+    raw_symbols = formula.get("semantic_required_symbols")
+    if not raw_symbols:
+        # ``input_symbols`` is intentionally not used as a primary source:
+        # it is often the reduced execution B-set responsible for a hidden
+        # AB/BC/AD dependency.  The equation symbol set is the semantic
+        # boundary for a one-way teaching application.
+        raw_symbols = formula.get("symbols") or ()
+    semantic_symbols = tuple(
+        str(symbol)
+        for symbol in raw_symbols or ()
+        if str(symbol) and str(symbol) != output_symbol
+    )
+    annotated["semantic_required_symbols"] = list(dict.fromkeys(semantic_symbols))
+
+    dependencies: list[str] = []
+    for symbol in semantic_symbols:
+        canonical_symbol = symbol
+        parts = symbol.split("__")
+        if len(parts) == 3 and parts[0] == "LEN":
+            first, second = sorted((parts[1].lower(), parts[2].lower()))
+            canonical_symbol = f"LEN__{first}__{second}"
+        if canonical_symbol in explicit_premise_symbols or symbol in explicit_premise_symbols:
+            continue
+        goal = _final_goal_from_symbol(symbol, {})
+        if goal and goal != output_goal and _final_is_compute_goal(goal):
+            dependencies.append(goal)
+    return _final_unique_chain(dependencies), annotated
+
+
 def _final_formula_with_direction(
     formula: Mapping[str, Any] | None,
     *,
@@ -4296,7 +6398,48 @@ def _final_formula_with_direction(
     if not isinstance(formula, Mapping):
         return None
     annotated = dict(formula)
+    metadata = annotated.get("metadata") if isinstance(annotated.get("metadata"), Mapping) else {}
+    if (
+        str(annotated.get("formula_name") or "") == "structural_triangle_proof"
+        or bool(metadata.get("teaching_relation_node"))
+    ):
+        # These nodes depend on an explicit prove/fact node, not on algebraic
+        # symbols.  Falling back to every formula symbol would turn a ratio
+        # consequence into spurious lcompute prerequisites.
+        annotated["solve_for"] = output_goal
+        annotated["input_symbols"] = []
+        return annotated
     output_symbol = _final_symbol_for_goal(output_goal) or str(output_goal)
+    formula_name = str(annotated.get("formula_name") or "")
+    # Keep the semantic equation boundary separate from the one-way planning
+    # boundary.  For cosine law, the equation genuinely contains every side
+    # symbol (including a second unknown such as AE); replacing that set with
+    # the current B-list made an underdetermined application look complete.
+    if formula_name == "law_of_cosines":
+        semantic_required_symbols = [
+            str(symbol)
+            for symbol in formula.get("symbols") or ()
+            if str(symbol) and str(symbol) != output_symbol
+        ]
+    elif formula.get("semantic_required_symbols"):
+        semantic_required_symbols = [
+            str(symbol)
+            for symbol in formula.get("semantic_required_symbols") or ()
+            if str(symbol) and str(symbol) != output_symbol
+        ]
+    elif formula.get("input_symbols"):
+        semantic_required_symbols = [
+            str(symbol)
+            for symbol in formula.get("input_symbols") or ()
+            if str(symbol) and str(symbol) != output_symbol
+        ]
+    else:
+        semantic_required_symbols = [
+            str(symbol)
+            for symbol in formula.get("symbols") or ()
+            if str(symbol) and str(symbol) != output_symbol
+        ]
+    annotated["semantic_required_symbols"] = list(dict.fromkeys(semantic_required_symbols))
     input_symbols = [
         symbol
         for symbol in (
@@ -4311,6 +6454,7 @@ def _final_formula_with_direction(
             if str(symbol) and str(symbol) != output_symbol
         ]
     annotated["solve_for"] = output_symbol
+    annotated["plan_input_symbols"] = list(dict.fromkeys(input_symbols))
     annotated["input_symbols"] = list(dict.fromkeys(input_symbols))
     return annotated
 
@@ -4376,7 +6520,29 @@ def _final_plan_reasoning_dependencies(
             teaching_step["core_formula"] = dict(semantic_formula)
         if not teaching_step:
             teaching_step = None
-        if target_goal.startswith("angle3_compute ") and selected_plan_b_goals:
+        semantic_formula_name = str(
+            (semantic_formula or {}).get("formula_name") or ""
+        ) if isinstance(semantic_formula, Mapping) else ""
+        semantic_formula_domain = str(
+            (semantic_formula or {}).get("formula_domain") or ""
+        ) if isinstance(semantic_formula, Mapping) else ""
+        is_same_domain_angle_formula = (
+            semantic_formula_name in {
+                "angle_system_replay_closure",
+                "angle3_const",
+                "angle3_eq",
+                "angle3_topology",
+                "triangle_sum",
+                "supplementary",
+                "parallel_transversal",
+            }
+            or semantic_formula_domain == "angle3"
+        )
+        if (
+            target_goal.startswith("angle3_compute ")
+            and selected_plan_b_goals
+            and is_same_domain_angle_formula
+        ):
             # A same-domain angle closure may traverse several base facts and
             # aliases internally.  Its selected B-set already isolates the
             # one non-initial, cross-domain materialization boundary.  Do not
@@ -4385,6 +6551,7 @@ def _final_plan_reasoning_dependencies(
             replay_formula = dict(semantic_formula or {})
             replay_metadata = dict(replay_formula.get("metadata") or {})
             replay_metadata["teaching_mode"] = "same_domain_angle_replay"
+            replay_metadata["underlying_formula"] = dict(semantic_formula or {})
             raw_dsl = str(raw.get("construction_dsl") or "") if isinstance(raw, Mapping) else ""
             rectangle_match = re.search(
                 r"(?:^|[;\n]\s*)assume\s+shape\s+rectangle\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)",
@@ -4567,7 +6734,9 @@ def _rewrite_final_dataset_chains(
                 teaching_explicit_premise_goals.add(f"lcompute {args[1]} {args[0]}")
             elif predicate in {"angle3_const", "angle3_value"} and len(args) >= 3:
                 suffix = " ".join(args[:3])
-                teaching_explicit_premise_goals.add(f"angle3_compute {suffix}")
+                teaching_explicit_premise_goals.update(
+                    _final_angle_goal_aliases(f"angle3_compute {suffix}")
+                )
                 # An angle value in the DSL is not itself a materialized
                 # SIN/COS/TAN fact.  Trig belongs to a separate algebraic
                 # domain in the replay solver, so it must be emitted as a
@@ -4732,7 +6901,39 @@ def _rewrite_final_dataset_chains(
     for record in context_rows:
         goal = str(record.get("a_goal") or "")
         original_chain = original_chain_for(record)
-        prefix = tuple(item for item in original_chain if item.startswith("prove "))
+        # A structural B is an intervention, not an optional explanation
+        # hint.  The dynamic compute planner below is allowed to expand its
+        # numerical consequences, but it must never replace this action with
+        # one of those downstream ``*_compute`` nodes.  Older candidates kept
+        # the action only in discovery_debug, which is why e.g. geoqa_5617
+        # exported ``angle3_compute b o d`` as B instead of the original
+        # ``prove angle3_eq a c d b c d``.
+        raw_candidate_for_prefix = (
+            record.get("raw_candidate") if isinstance(record, Mapping) else None
+        )
+        raw_debug_for_prefix = (
+            raw_candidate_for_prefix.get("discovery_debug")
+            if isinstance(raw_candidate_for_prefix, Mapping)
+            else {}
+        )
+        structural_actions = (
+            raw_debug_for_prefix.get("structural_prove_actions")
+            if isinstance(raw_debug_for_prefix, Mapping)
+            else ()
+        )
+        structural_prefix = []
+        for action in structural_actions or ():
+            tokens = (
+                action if isinstance(action, (list, tuple)) else str(action).split()
+            )
+            text = " ".join(str(item) for item in tokens if str(item))
+            if text:
+                structural_prefix.append(
+                    text if text.startswith("prove ") else f"prove {text}"
+                )
+        prefix = _final_unique_chain(
+            (*[item for item in original_chain if item.startswith("prove ")], *structural_prefix)
+        )
         raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
         debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
         plan_result = _final_plan_reasoning_dependencies(record)
@@ -4740,7 +6941,7 @@ def _rewrite_final_dataset_chains(
             dependencies, source, plan_step = plan_result
             if plan_step is not None:
                 teaching_step_by_record[record_key(record)] = plan_step
-        if isinstance(debug, Mapping) and bool(debug.get("semantic_route_selected")):
+        elif isinstance(debug, Mapping) and bool(debug.get("semantic_route_selected")):
             semantic_route_record_keys.add(record_key(record))
             state_tree_plan = debug.get("state_tree_plan")
             if isinstance(state_tree_plan, Mapping):
@@ -4810,6 +7011,206 @@ def _rewrite_final_dataset_chains(
             if not is_teaching_mounted_known(dependency)
         )
         dependency_source_by_record[record_key(record)] = source
+
+    # Teaching-only intermediate steps are not promoted to the global A
+    # candidate pool: their purpose is to make every selected formula input
+    # replayable in the inference graph.  A goal can have several valid
+    # formula routes across different candidate rows, so the candidate owner
+    # must be part of the key.  The goal-only map remains a fallback solely
+    # for ownerless synthetic nodes; using it for a selected record caused a
+    # midpoint-area route from one candidate to overwrite another candidate's
+    # direct base-height route.
+    virtual_teaching_step_by_goal: dict[str, Mapping[str, Any]] = {}
+    virtual_teaching_step_by_record_goal: dict[tuple[str, str], Mapping[str, Any]] = {}
+
+    def register_virtual_teaching_step(
+        record: Mapping[str, Any],
+        virtual_goal: str,
+        virtual_step: Mapping[str, Any],
+        *,
+        replace_ordinary: bool = False,
+    ) -> None:
+        owner_key = (record_key(record), virtual_goal)
+        existing = virtual_teaching_step_by_record_goal.get(owner_key)
+        if existing is None:
+            virtual_teaching_step_by_record_goal[owner_key] = virtual_step
+        elif replace_ordinary and str(existing.get("kind") or "") in {
+            "synthetic_teaching_leaf",
+            "selected_plan_application",
+        }:
+            virtual_teaching_step_by_record_goal[owner_key] = virtual_step
+
+        global_existing = virtual_teaching_step_by_goal.get(virtual_goal)
+        if global_existing is None:
+            virtual_teaching_step_by_goal[virtual_goal] = virtual_step
+
+    def virtual_teaching_step_for(
+        virtual_goal: str,
+        owner: Mapping[str, Any] | None,
+    ) -> Mapping[str, Any] | None:
+        if owner is not None:
+            return virtual_teaching_step_by_record_goal.get(
+                (record_key(owner), virtual_goal)
+            )
+        return virtual_teaching_step_by_goal.get(virtual_goal)
+
+    # A lifted special-angle candidate has two outputs even though execution
+    # canonicalization exposes only the final angle as A.  Register both
+    # teaching edges before ordinary plan/event fallbacks can turn the trig
+    # value into an unexplained leaf or attach its theorem to the angle root.
+    for record in context_rows:
+        lifted_step = _final_record_lifted_trig_angle_step(record)
+        if lifted_step is None:
+            continue
+        trig_goal = str(lifted_step["trig_goal"])
+        angle_goal = str(lifted_step["angle_goal"])
+        register_virtual_teaching_step(
+            record,
+            trig_goal,
+            {
+                "dependencies": tuple(lifted_step["theorem_dependencies"]),
+                "core_formula": dict(lifted_step["theorem_formula"]),
+                "kind": "pre_lift_trig_formula_application",
+            },
+            replace_ordinary=True,
+        )
+        register_virtual_teaching_step(
+            record,
+            angle_goal,
+            {
+                "dependencies": (trig_goal,),
+                "core_formula": dict(lifted_step["bridge_formula"]),
+                "kind": "representation_lift_bridge",
+            },
+            replace_ordinary=True,
+        )
+
+    for record in context_rows:
+        # Register coupled systems before ordinary single-output shortcuts.
+        # Their two outputs are mathematically co-solved, so an affine or
+        # cosine event for one member must not overwrite this acyclic route.
+        for virtual_goal, virtual_step in _joint_midpoint_cosine_teaching_steps(record).items():
+            register_virtual_teaching_step(record, virtual_goal, virtual_step)
+        for step_source in (
+            _declared_shape_explicit_teaching_steps(record),
+            _base_direct_explicit_teaching_steps(record),
+            _midpoint_explicit_teaching_steps(record),
+        ):
+            for virtual_goal, virtual_step in step_source.items():
+                existing = virtual_teaching_step_by_record_goal.get(
+                    (record_key(record), virtual_goal)
+                )
+                if existing is None:
+                    register_virtual_teaching_step(record, virtual_goal, virtual_step)
+                    continue
+                existing_formula = existing.get("core_formula") if isinstance(existing, Mapping) else None
+                candidate_formula = (
+                    virtual_step.get("core_formula") if isinstance(virtual_step, Mapping) else None
+                )
+                if (
+                    isinstance(existing_formula, Mapping)
+                    and isinstance(candidate_formula, Mapping)
+                    and str(existing_formula.get("equation") or "")
+                    == str(candidate_formula.get("equation") or "")
+                ):
+                    continue
+                # Competing virtual routes are deliberately not silently
+                # merged. The existing dependency/audit selection remains
+                # authoritative; a later coverage check rejects it if its
+                # inputs are incomplete.
+
+    # ``support_plan`` candidates retain their complete action route under
+    # ``expanded_steps``.  The final step's compact B-set alone is not a
+    # teaching derivation of its B angle: e.g. DAE still requires AD.  Promote
+    # every expanded plan step to a virtual edge so the teaching DAG cannot
+    # truncate ``AD -> ∠DAE`` into a trig-to-angle synthetic leaf.
+    for record in context_rows:
+        raw = record.get("raw_candidate") if isinstance(record, Mapping) else None
+        debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+        plan = debug.get("state_tree_plan") if isinstance(debug, Mapping) else None
+        construction_dsl = str(
+            record.get("construction_dsl")
+            or (raw.get("construction_dsl") if isinstance(raw, Mapping) else "")
+            or ""
+        )
+        if not isinstance(plan, Mapping):
+            continue
+        for step in plan.get("expanded_steps") or ():
+            if not isinstance(step, Mapping):
+                continue
+            output = str(step.get("a_goal") or "")
+            formula = step.get("core_formula")
+            if not output or not isinstance(formula, Mapping):
+                continue
+            lifted_step = _final_lifted_trig_angle_step(
+                step,
+                output_goal=output,
+                construction_dsl=construction_dsl,
+            )
+            if lifted_step is not None:
+                trig_goal = str(lifted_step["trig_goal"])
+                register_virtual_teaching_step(
+                    record,
+                    trig_goal,
+                    {
+                        "dependencies": tuple(lifted_step["theorem_dependencies"]),
+                        "core_formula": dict(lifted_step["theorem_formula"]),
+                        "kind": "pre_lift_trig_formula_application",
+                    },
+                    replace_ordinary=True,
+                )
+                register_virtual_teaching_step(
+                    record,
+                    output,
+                    {
+                        "dependencies": (trig_goal,),
+                        "core_formula": dict(lifted_step["bridge_formula"]),
+                        "kind": "representation_lift_bridge",
+                    },
+                    replace_ordinary=True,
+                )
+                continue
+            execution_inputs = tuple(
+                str(item)
+                for item in step.get("b_goals") or ()
+                if str(item) and str(item) != output and _final_is_compute_goal(str(item))
+            )
+            inputs, teaching_formula = _final_formula_semantic_dependencies(
+                formula,
+                output_goal=output,
+                construction_dsl=construction_dsl,
+            )
+            # Formula-free same-domain replay closures are the only valid
+            # fallback to the compact B-set.  For every algebraic formula an
+            # empty semantic boundary means it is a premise/definition, not
+            # an invitation to smuggle in a reduced solver dependency.
+            if not inputs and not teaching_formula.get("semantic_required_symbols"):
+                inputs = execution_inputs
+            if not inputs:
+                continue
+            candidate = {
+                "dependencies": inputs,
+                "core_formula": teaching_formula,
+                "kind": "expanded_plan_formula_application",
+                "execution_dependencies": execution_inputs,
+            }
+            existing = virtual_teaching_step_by_record_goal.get(
+                (record_key(record), output)
+            )
+            if existing is None:
+                register_virtual_teaching_step(record, output, candidate)
+                continue
+            # Never overwrite a dedicated direct-certificate route.  For an
+            # ordinary synthetic angle leaf, however, the expanded state-tree
+            # plan is strictly more informative and must win.
+            existing_kind = str(existing.get("kind") or "")
+            if existing_kind in {"synthetic_teaching_leaf", "selected_plan_application"}:
+                register_virtual_teaching_step(
+                    record,
+                    output,
+                    candidate,
+                    replace_ordinary=True,
+                )
 
     def minimize_midpoint_whole_dependencies(
         record: Mapping[str, Any],
@@ -5059,6 +7460,25 @@ def _rewrite_final_dataset_chains(
                 or is_teaching_mounted_known(event_goal)
             ):
                 return ()
+            virtual_step = virtual_teaching_step_for(event_goal, record)
+            if isinstance(virtual_step, Mapping):
+                route: list[str] = []
+                for dependency in virtual_step.get("dependencies") or ():
+                    dependency_goal = str(dependency)
+                    if not dependency_goal:
+                        continue
+                    nested = expand_selected_event(
+                        dependency_goal,
+                        event_stack=(*event_stack, event_goal),
+                    )
+                    if nested is None:
+                        return None
+                    route.extend(nested)
+                    dynamic_available.update(nested)
+                if event_goal not in dynamic_available:
+                    route.append(event_goal)
+                    dynamic_available.add(event_goal)
+                return _final_unique_chain(route)
             event = selected_event or goal_to_event.get(event_goal)
             if event is None:
                 return None
@@ -5582,6 +8002,60 @@ def _rewrite_final_dataset_chains(
                 if symbol:
                     by_symbol.setdefault(symbol, []).append(candidate)
 
+            # An event's materialization symbols are an execution boundary
+            # and can be an eliminated residual (for example cos∠BAE for the
+            # displayed formula AD=BC).  When the event has a presentation
+            # formula, bind the synthetic node to that formula's semantic
+            # inputs instead.  This is deliberately done here as well as for
+            # expanded plan steps: many compact global candidates have no
+            # ``expanded_steps`` and reach intermediate nodes only through
+            # their selected closure events.
+            presentation_formula = presentation_formula_for_event(event)
+            if isinstance(presentation_formula, Mapping):
+                construction_dsl = str(
+                    owner.get("construction_dsl")
+                    or (
+                        owner.get("raw_candidate", {}).get("construction_dsl")
+                        if isinstance(owner.get("raw_candidate"), Mapping)
+                        else ""
+                    )
+                    or ""
+                )
+                semantic_dependencies, teaching_formula = _final_formula_semantic_dependencies(
+                    presentation_formula,
+                    output_goal=goal,
+                    construction_dsl=construction_dsl,
+                )
+                # Formula extraction operates on mathematical symbols, while
+                # the enclosing teaching graph knows which quantities are
+                # explicit DSL givens.  Apply that boundary before registering
+                # or returning the event edge; otherwise an angle3_const such
+                # as ∠ACB=π/3 becomes a spurious ``angle3_compute`` action.
+                semantic_dependencies = tuple(
+                    dependency_goal
+                    for dependency_goal in semantic_dependencies
+                    if not is_mounted_known(dependency_goal)
+                )
+                if teaching_formula.get("semantic_required_symbols"):
+                    existing_virtual = virtual_teaching_step_for(goal, owner)
+                    if existing_virtual is None:
+                        register_virtual_teaching_step(owner, goal, {
+                            "dependencies": semantic_dependencies,
+                            "core_formula": teaching_formula,
+                            "kind": "event_semantic_formula_application",
+                            "source_event_id": str(event.get("event_id") or "") or None,
+                        })
+                    for dependency_goal in semantic_dependencies:
+                        dependency_symbol = _final_symbol_for_goal(dependency_goal) or ""
+                        matches = by_symbol.get(dependency_symbol, [])
+                        if matches:
+                            bind_leaf_event(
+                                dependency_goal,
+                                min(matches, key=teaching_event_rank),
+                                owner,
+                            )
+                    return semantic_dependencies
+
             def ddar_direct_input_event(symbol: str) -> Mapping[str, Any] | None:
                 """Promote a DDAR-known formula input to a B-only leaf.
 
@@ -5650,7 +8124,21 @@ def _rewrite_final_dataset_chains(
 
             branch = str(event.get("_final_context_branch") or "")
             parent_events: list[Mapping[str, Any]] = []
-            for event_id in event.get("support_event_ids") or ():
+            # ``support_event_ids`` belongs to the numerical closure and can
+            # describe an alternative elimination route.  Once the closure
+            # records an explicit teaching boundary, that boundary is the
+            # authoritative replay input set.  For CM = CO this prevents the
+            # raw CN-based elimination route from leaking into the teaching
+            # graph alongside the intended CM -> CO transfer.
+            teaching_inputs = tuple(
+                str(item)
+                for item in event.get("teaching_input_symbols") or ()
+                if str(item)
+            )
+            support_event_ids = () if teaching_inputs else (
+                event.get("support_event_ids") or ()
+            )
+            for event_id in support_event_ids:
                 matches = by_id.get(str(event_id), [])
                 if matches:
                     parent_events.append(
@@ -5727,28 +8215,109 @@ def _rewrite_final_dataset_chains(
             if node and node not in node_order:
                 node_order.append(node)
 
+        def explicit_angle_trig_bridge(node: str) -> Mapping[str, Any] | None:
+            """Materialize a formula-only sin/cos/tan input from a DSL angle.
+
+            Area formulas can require ``sin∠BCD`` even when the state-tree
+            action list has no standalone trig event.  A coverage-only bridge
+            is insufficient: it leaves an unbound synthetic leaf.  Build the
+            same deterministic bridge as an actual teaching edge, while the
+            explicit angle remains a zero-cost DSL premise.
+            """
+
+            angle_goal = _final_same_angle3_goal_for_trig(node)
+            if not angle_goal:
+                return None
+            aliases = _final_angle_goal_aliases(angle_goal)
+            source_angle = next(
+                (alias for alias in aliases if alias in teaching_explicit_premise_goals),
+                None,
+            )
+            if source_angle is None:
+                return None
+            trig_symbol = _final_symbol_for_goal(node)
+            angle_symbol = _final_symbol_for_goal(source_angle)
+            if not trig_symbol or not angle_symbol:
+                return None
+            trig_kind = node.split()[0].split("_", 1)[0]
+            return {
+                "dependencies": (),
+                "core_formula": {
+                    "formula_id": f"angle_to_trig:explicit:{trig_symbol}",
+                    "formula_name": "angle_to_trig",
+                    "formula_domain": "trig",
+                    "equation": f"Eq({trig_symbol}, {trig_kind}(pi*{angle_symbol}))",
+                    "symbols": [angle_symbol, trig_symbol],
+                    "semantic_required_symbols": [angle_symbol],
+                    "input_symbols": [angle_symbol],
+                    "source_statements": [],
+                    "metadata": {
+                        "input_angle_goal": source_angle,
+                        "semantic_origin": "explicit_cross_domain_materialization",
+                    },
+                },
+                "kind": "deterministic_teaching_bridge",
+            }
+
         def visit(node: str) -> None:
             if not node or is_mounted_known(node) or node in visited:
                 return
             visited.add(node)
             remember(node)
+            record = selected_by_goal.get(node)
+            forced_event = selected_leaf_event_by_goal.get(node)
+            forced_owner = selected_leaf_owner_by_goal.get(node)
+            virtual_owner = record or forced_owner
+            virtual_step = virtual_teaching_step_for(node, virtual_owner)
+            if virtual_step is None:
+                virtual_step = explicit_angle_trig_bridge(node)
+                if virtual_step is not None:
+                    if virtual_owner is not None:
+                        register_virtual_teaching_step(
+                            virtual_owner, node, virtual_step
+                        )
+                    else:
+                        virtual_teaching_step_by_goal[node] = virtual_step
+            if isinstance(virtual_step, Mapping):
+                dependencies_by_goal[node] = tuple(
+                    dependency
+                    for dependency in virtual_step.get("dependencies") or ()
+                    if (
+                        dependency
+                        and dependency != node
+                        and _final_is_teaching_goal(str(dependency))
+                        and not is_mounted_known(str(dependency))
+                    )
+                )
+                for dependency in dependencies_by_goal[node]:
+                    if is_mounted_known(str(dependency)):
+                        # A direct DSL premise satisfies this formula input
+                        # but is not itself a teaching action.  Remembering
+                        # it before this check creates an unbound synthetic
+                        # leaf (notably reversed angle constants) even though
+                        # the normalizer correctly treats it as a premise.
+                        continue
+                    remember(dependency)
+                    visit(dependency)
+                return
             # A parent formula can select a concrete event for an input that
             # is also independently eligible as an A candidate.  The parent
             # event wins: replacing it with that A candidate's arbitrary
             # best route can lengthen (or even change) the explanation.  In
             # GeoQA_3073 this used to replace the selected triangle-sum
             # derivation of ∠BAC with a later tan -> angle inversion.
-            forced_event = selected_leaf_event_by_goal.get(node)
-            forced_owner = selected_leaf_owner_by_goal.get(node)
-            if forced_event is not None and forced_owner is not None:
-                dependencies_by_goal[node] = direct_event_dependencies(
-                    node, forced_event, forced_owner
+            if record is None and forced_event is not None and forced_owner is not None:
+                dependencies_by_goal[node] = tuple(
+                    dependency
+                    for dependency in direct_event_dependencies(
+                        node, forced_event, forced_owner
+                    )
+                    if not is_mounted_known(dependency)
                 )
                 for dep in dependencies_by_goal[node]:
                     remember(dep)
                     visit(dep)
                 return
-            record = selected_by_goal.get(node)
             if record is None:
                 # A node without a standalone A-row is still a derived
                 # teaching step when its parent selected a concrete event for
@@ -5852,9 +8421,14 @@ def _rewrite_final_dataset_chains(
         for output in node_order:
             inputs = dependencies_by_goal.get(output, ())
             record = selected_by_goal.get(output)
+            virtual_owner = record or selected_leaf_owner_by_goal.get(output)
+            virtual_step = virtual_teaching_step_for(output, virtual_owner)
             plan_step = teaching_step_by_record.get(record_key(record)) if record else None
             core_formula = (
-                dict(plan_step.get("core_formula") or {})
+                dict(virtual_step.get("core_formula") or {})
+                if isinstance(virtual_step, Mapping)
+                and isinstance(virtual_step.get("core_formula"), Mapping)
+                else dict(plan_step.get("core_formula") or {})
                 if isinstance(plan_step, Mapping)
                 and isinstance(plan_step.get("core_formula"), Mapping)
                 else None
@@ -5862,6 +8436,11 @@ def _rewrite_final_dataset_chains(
             source_event = selected_leaf_event_by_goal.get(output)
             if source_event is None and record is not None:
                 source_event = selected_target_event(record)
+            virtual_source_event_id = (
+                str(virtual_step.get("source_event_id") or "")
+                if isinstance(virtual_step, Mapping)
+                else ""
+            )
             if core_formula is None and source_event is not None:
                 core_formula = presentation_formula_for_event(source_event)
             core_formula = _final_formula_with_direction(
@@ -5874,7 +8453,9 @@ def _rewrite_final_dataset_chains(
                     {
                         "id": f"teaching:{output}",
                         "kind": (
-                            "selected_plan_application"
+                            str(virtual_step.get("kind") or "selected_plan_application")
+                            if isinstance(virtual_step, Mapping)
+                            else "selected_plan_application"
                             if inputs
                             else "synthetic_teaching_leaf"
                         ),
@@ -5885,7 +8466,7 @@ def _rewrite_final_dataset_chains(
                         "source_event_id": (
                             str(source_event.get("event_id"))
                             if isinstance(source_event, Mapping) and source_event.get("event_id")
-                            else None
+                            else virtual_source_event_id or None
                         ),
                         "source_candidate_id": (
                             selected_leaf_owner_by_goal.get(output, record).get("id")
@@ -6266,8 +8847,11 @@ def _rewrite_final_dataset_chains(
             # exportable subgoal through a longer route than the parent event
             # selected for the flat plan.  Do not let that stale expansion
             # overwrite a shorter, auditable teaching chain.
-            if graph_chain and len(graph_chain) <= len(teaching_chain):
-                teaching_chain = graph_chain
+            if graph_chain:
+                # Preserve the structural prefix even when the graph has a
+                # shorter numeric suffix.  This is intentionally not a
+                # length comparison: the action is the causal B boundary.
+                teaching_chain = _final_unique_chain((*prefix, *graph_chain))
         teaching_depth_metrics = _final_teaching_difficulty_metrics(
             teaching_subgoal_graph,
             teaching_chain,
@@ -6301,6 +8885,11 @@ def _rewrite_final_dataset_chains(
         new_record["replay_chain"] = list(replay_chain or original_chain)
         new_record["replay_chain_display"] = " -> ".join(replay_chain or original_chain)
         new_record["replay_chain_depth"] = max(0, len(replay_chain or original_chain) - 1)
+        if prefix:
+            # ``b_goals`` is the externally visible A/B boundary.  Do not
+            # overwrite a structural intervention with the first numerical
+            # quantity selected while replaying its consequences.
+            new_record["b_goals"] = list(prefix)
         new_record["provenance_chain"] = list(provenance_chain)
         new_record["provenance_chain_display"] = " -> ".join(provenance_chain)
         new_record["provenance_chain_depth"] = max(0, len(provenance_chain) - 1)
@@ -6987,29 +9576,187 @@ def _write_final_dataset(
     _write_json(path, payload)
 
 
+def _format_angle_answer_value(value: Any) -> str:
+    """Render an ``angle3_compute`` value, stored in units of π."""
+
+    text = str(value).strip()
+    text = re.sub(r"Fraction\(\s*([+-]?\d+)\s*,\s*([1-9]\d*)\s*\)", r"\1/\2", text)
+    text = text.replace(" ", "").replace("PI", "π").replace("pi", "π")
+    if "π" in text:
+        return text
+
+    match = re.fullmatch(r"([+-]?\d+)(?:/([1-9]\d*))?", text)
+    if match is None:
+        # Preserve an unexpected symbolic value verbatim: adding π to an
+        # expression whose unit is unknown would be more misleading.
+        return text
+    numerator, denominator = match.groups()
+    if numerator == "0":
+        return "0"
+    if denominator is None or denominator == "1":
+        if numerator == "1":
+            return "π"
+        if numerator == "-1":
+            return "-π"
+        return f"{numerator}π"
+    if numerator == "1":
+        return f"π/{denominator}"
+    if numerator == "-1":
+        return f"-π/{denominator}"
+    return f"{numerator}π/{denominator}"
+
+
+def _format_compute_answer_value(value: Any, *, goal: str = "") -> str:
+    """Render a persisted symbolic compute value for the review Markdown."""
+
+    if goal.split(maxsplit=1)[0:1] == ["angle3_compute"]:
+        return _format_angle_answer_value(value)
+
+    text = str(value).strip()
+    text = re.sub(r"sqrt\(([^()]+)\)", r"√(\1)", text)
+    text = re.sub(r"√\(([A-Za-z0-9]+)\)", r"√\1", text)
+    text = text.replace("**", "^").replace("pi", "π").replace("PI", "π")
+    text = re.sub(r"(?<=\d)\*√", "√", text)
+    return text
+
+
+def _compute_answer_label(goal: Any) -> str:
+    """Return a concise mathematical label for a public compute goal."""
+
+    tokens = str(goal or "").split()
+    if len(tokens) == 3 and tokens[0] == "lcompute":
+        return "".join(item.upper() for item in tokens[1:])
+    if len(tokens) == 4 and tokens[0] == "angle3_compute":
+        return "∠" + "".join(item.upper() for item in tokens[1:])
+    if len(tokens) == 4 and tokens[0] in {"sin_compute", "cos_compute", "tan_compute"}:
+        return tokens[0].split("_", 1)[0] + "∠" + "".join(item.upper() for item in tokens[1:])
+    if len(tokens) >= 3 and tokens[0] == "scompute":
+        shape = tokens[1].lower()
+        points = "".join(item.upper() for item in tokens[2:])
+        if shape == "triangle":
+            return f"S(△{points})"
+        return f"S({shape} {points})"
+    return str(goal or "计算目标")
+
+
+def _compute_standard_answer(
+    row: Mapping[str, Any],
+    *,
+    catalog: EvidenceCatalog | None,
+) -> str:
+    """Read a compute target's auditable value without rerunning the solver."""
+
+    if str(row.get("type") or "") != "compute":
+        return "-"
+    goal = str(row.get("a_goal") or "")
+    if not goal:
+        return "（缺少 compute 目标）"
+
+    events: list[Mapping[str, Any]] = []
+
+    def add_event(value: Any) -> None:
+        resolved = catalog.resolve(value) if catalog is not None else value
+        if isinstance(resolved, Mapping):
+            events.append(resolved)
+
+    raw_candidate = row.get("raw_candidate")
+    debug = raw_candidate.get("discovery_debug") if isinstance(raw_candidate, Mapping) else None
+    if isinstance(debug, Mapping):
+        add_event(debug.get("target_event"))
+        for key in ("action_events", "explanation_events"):
+            for event in debug.get(key) or ():
+                add_event(event)
+    context = row.get("_final_event_context")
+    if isinstance(context, Mapping):
+        for event in context.get("events") or ():
+            add_event(event)
+
+    # The compact final dataset intentionally stores event bodies once in the
+    # catalog.  Teaching edges retain their event id, so recover the exact
+    # output event from that immutable catalog when the candidate body is
+    # compacted or an older run lacks a target_event field.
+    teaching_graph = row.get("teaching_reasoning_graph")
+    teaching_edges = (
+        teaching_graph.get("hyperedges") or ()
+        if isinstance(teaching_graph, Mapping)
+        else ()
+    )
+    target_event_ids = {
+        str(edge.get("source_event_id") or "")
+        for edge in teaching_edges
+        if isinstance(edge, Mapping) and str(edge.get("output") or "") == goal
+    }
+    if catalog is not None:
+        for event in catalog.entries.values():
+            if not isinstance(event, Mapping):
+                continue
+            constant = event.get("constant")
+            event_goal = (
+                str(constant.get("compute_goal") or "")
+                if isinstance(constant, Mapping)
+                else ""
+            )
+            event_id = str(event.get("event_id") or "")
+            if event_goal == goal and (not target_event_ids or event_id in target_event_ids):
+                events.append(event)
+
+    for event in events:
+        constant = event.get("constant")
+        if not isinstance(constant, Mapping) or str(constant.get("compute_goal") or "") != goal:
+            continue
+        value = constant.get("value")
+        if value not in (None, ""):
+            return f"{_compute_answer_label(goal)} = {_format_compute_answer_value(value, goal=goal)}"
+    return "（未找到可审计的计算结果）"
+
+
+def _difficulty_indicator(row: Mapping[str, Any]) -> str:
+    """Return the persisted teaching-chain difficulty indicator."""
+
+    depth = row.get("difficulty_depth")
+    if depth in (None, ""):
+        return "-"
+    metrics = row.get("teaching_depth_metrics")
+    metric_name = str(row.get("difficulty_metric") or "")
+    if not metric_name and isinstance(metrics, Mapping):
+        metric_name = str(metrics.get("metric_name") or "")
+    return f"{depth}" + (f" ({metric_name})" if metric_name else "")
+
+
 def _write_final_dataset_markdown(path: Path, records: Iterable[dict[str, Any]]) -> None:
     rows = list(records)
+    catalog_path = path.parent / FINAL_EVIDENCE_CATALOG_NAME
+    catalog = EvidenceCatalog.load(catalog_path) if catalog_path.is_file() else None
     lines = [
         "# Final Dataset",
         "",
         f"- Samples: `{len(rows)}`",
         "",
-        "| # | Type | A | B | Depth | Route | Chain |",
-        "|---:|---|---|---|---:|---|---|",
+        "| # | Type | A | B | 标准答案 | 难度系数 | SFT 接收 | Route | Chain |",
+        "|---:|---|---|---|---|---|---|---|---|",
     ]
     for index, row in enumerate(rows, 1):
         b_goals = ", ".join(row.get("b_goals") or []) or "-"
         chain = str(
-            row.get("teaching_branch_display")
+            (
+                row.get("teaching_proof_chain_display")
+                if row.get("type") == "prove"
+                else None
+            )
+            or row.get("teaching_branch_display")
             or row.get("chain_display")
             or row.get("chain_layer_display")
             or ""
         )
         escape = lambda value: str(value).replace("|", "\\|").replace("\n", "<br>")
+        answer = _compute_standard_answer(row, catalog=catalog)
+        difficulty = _difficulty_indicator(row)
+        sft_status = "是" if bool(row.get("sft_eligible")) else "否"
         lines.append(
             f"| {index} | `{escape(row.get('type'))}` | "
             f"`{escape(row.get('a_goal'))}` | {escape(b_goals)} | "
-            f"{row.get('chain_depth', 0)} | `{escape(row.get('route'))}` | "
+            f"`{escape(answer)}` | `{escape(difficulty)}` | {sft_status} | "
+            f"`{escape(row.get('route'))}` | "
             f"{escape(chain)} |"
         )
     reasoning_rows = [
@@ -7027,6 +9774,9 @@ def _write_final_dataset_markdown(path: Path, records: Iterable[dict[str, Any]])
                     "",
                     f"- 类型：`{row.get('type')}`",
                     f"- B：`{b_goals}`",
+                    f"- 标准答案：`{_compute_standard_answer(row, catalog=catalog)}`",
+                    f"- 难度系数：`{_difficulty_indicator(row)}`",
+                    f"- SFT 接收：`{'是' if bool(row.get('sft_eligible')) else '否'}`",
                     f"- 教学链：`{row.get('teaching_branch_display') or row.get('chain_display') or row.get('chain_layer_display') or ''}`",
                     "",
                     str(row["reasoning_text"]).strip(),
@@ -7150,8 +9900,9 @@ def _final_record_with_mounted_known_from_run(
     cache_key = str(intervention_path)
     if cache_key not in intervention_cache:
         if intervention_path.is_file():
-            intervention_cache[cache_key] = json.loads(
-                intervention_path.read_text(encoding="utf-8")
+            intervention_cache[cache_key] = _hydrate_intervention_payload(
+                json.loads(intervention_path.read_text(encoding="utf-8")),
+                intervention_path=intervention_path,
             )
         else:
             intervention_cache[cache_key] = None
@@ -7223,8 +9974,12 @@ def _final_candidate_rows_from_run(
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            candidate = ComputeCandidate.from_dict(
+            raw_candidate = _hydrate_candidate_row_from_path(
                 json.loads(line),
+                candidate_path=path,
+            )
+            candidate = ComputeCandidate.from_dict(
+                raw_candidate,
                 base_dir=run_dir,
             )
             candidate = _candidate_with_mounted_known(
@@ -7601,6 +10356,99 @@ def _final_prove_sample_is_solver_only(sample: Mapping[str, Any]) -> bool:
     return reason == "Angle3 Affine" or reason.startswith("Angle3Bridge[")
 
 
+def _final_enforce_compute_sft_dependency_gate(sample: dict[str, Any]) -> bool:
+    """Apply the final, defensive compute dependency gate in place."""
+
+    if sample.get("type") != "compute":
+        return bool(sample.get("sft_eligible"))
+    metrics = sample.get("teaching_depth_metrics")
+    metric_status = (
+        str(metrics.get("status") or "missing")
+        if isinstance(metrics, Mapping)
+        else "missing"
+    )
+    metric_complete = bool(
+        isinstance(metrics, Mapping)
+        and metric_status == "ok"
+        and metrics.get("difficulty_depth") is not None
+        and metrics.get("teaching_chain_node_count") is not None
+    )
+    reasoning_formula = sample.get("reasoning_core_formula")
+    reasoning_metadata = (
+        reasoning_formula.get("metadata")
+        if isinstance(reasoning_formula, Mapping)
+        else None
+    )
+    semantic_steps = (
+        reasoning_metadata.get("teaching_semantic_steps")
+        if isinstance(reasoning_metadata, Mapping)
+        else None
+    )
+    semantic_outputs = {
+        str(step.get("output_goal") or "")
+        for step in semantic_steps or ()
+        if isinstance(step, Mapping) and str(step.get("output_goal") or "")
+    }
+    target_goal = str(sample.get("a_goal") or "")
+    target_step = next(
+        (
+            step
+            for step in semantic_steps or ()
+            if isinstance(step, Mapping)
+            and str(step.get("output_goal") or "") == target_goal
+        ),
+        None,
+    )
+    decomposable_system_collapsed = bool(
+        isinstance(reasoning_formula, Mapping)
+        and str(reasoning_formula.get("formula_name") or "")
+        == "minimal_equation_system"
+        and isinstance(target_step, Mapping)
+        and any(
+            str(goal) in semantic_outputs
+            for goal in target_step.get("semantic_input_goals") or ()
+            if str(goal) and str(goal) != target_goal
+        )
+    )
+    # Keep this final defensive pass aligned with the reasoning exporter.  A
+    # stale artifact may still say that reasoning is complete even though a
+    # trig-valued theorem was relabelled as an angle without the explicit
+    # trig->angle representation edge.
+    from newclid.data_generation.reasoning_graph import (
+        _angle_value_anchor_audit,
+        _representation_lift_bridge_audit,
+    )
+
+    representation_lift_audit = _representation_lift_bridge_audit(sample)
+    representation_lift_without_bridge = bool(
+        representation_lift_audit["required"]
+        and not representation_lift_audit["complete"]
+    )
+    angle_anchor_audit = _angle_value_anchor_audit(sample)
+    angle_value_anchor_missing = list(angle_anchor_audit["missing"])
+    quality = dict(sample.get("reasoning_quality") or {})
+    quality["difficulty_metric_status"] = metric_status
+    quality["difficulty_metric_complete"] = metric_complete
+    quality["decomposable_system_collapsed"] = decomposable_system_collapsed
+    quality["representation_lift_without_bridge"] = representation_lift_without_bridge
+    quality["representation_lift_bridge_audit"] = representation_lift_audit
+    quality["angle_value_anchor_missing"] = angle_value_anchor_missing
+    quality["angle_value_anchor_audit"] = angle_anchor_audit
+    quality["complete"] = bool(
+        quality.get("complete")
+        and metric_complete
+        and not decomposable_system_collapsed
+        and not representation_lift_without_bridge
+        and not angle_value_anchor_missing
+    )
+    sample["reasoning_quality"] = quality
+    sample["sft_eligible"] = bool(sample.get("sft_eligible") and quality["complete"])
+    teaching_graph = sample.get("teaching_reasoning_graph")
+    if isinstance(teaching_graph, dict):
+        teaching_graph["reasoning_quality"] = quality
+    return bool(sample["sft_eligible"])
+
+
 def refresh_final_dataset_file(
     final_dataset_path: Path,
     *,
@@ -7704,11 +10552,10 @@ def refresh_final_dataset_file(
                 for sample in original_prove_samples
                 if _final_prove_sample_is_solver_only(sample)
             ]
-            prove_samples = [
-                sample
-                for sample in original_prove_samples
-                if not _final_prove_sample_is_solver_only(sample)
-            ]
+            # Solver-only prove rows are not silently discarded: they must
+            # pass through the prove SFT gate and, when incomplete, remain in
+            # the rejection sidecar with their delta-ledger reference.
+            prove_samples = list(original_prove_samples)
             if removed_solver_only:
                 refresh_rejection_path = (
                     run_dir / "prove" / "refresh_filtered_prove_samples.jsonl"
@@ -7778,10 +10625,13 @@ def refresh_final_dataset_file(
         / "default_configs"
         / "unabridged_rules.txt",
     )
-    # A final dataset must not retain a compute row whose selected teaching
-    # formula still consumes a hidden closure quantity.  Keep rejected rows
-    # in a sidecar for diagnosis; they are not training examples.
+    # A final dataset must not retain a row whose selected teaching proof is
+    # incomplete.  This applies equally to compute paths and to structural
+    # prove samples: the latter used to bypass the SFT gate entirely.
     enriched_payload = json.loads(final_dataset_path.read_text(encoding="utf-8"))
+    for sample in enriched_payload.get("samples") or ():
+        if isinstance(sample, dict) and sample.get("type") == "compute":
+            _final_enforce_compute_sft_dependency_gate(sample)
     rejected_sft_compute = [
         sample
         for sample in enriched_payload.get("samples") or ()
@@ -7791,10 +10641,25 @@ def refresh_final_dataset_file(
             and not bool(sample.get("sft_eligible"))
         )
     ]
+    rejected_sft_prove = [
+        sample
+        for sample in enriched_payload.get("samples") or ()
+        if (
+            isinstance(sample, Mapping)
+            and sample.get("type") == "prove"
+            and not bool(sample.get("sft_eligible"))
+        )
+    ]
+    compute_rejection_path = run_dir / "final_dataset_sft_rejections.jsonl"
+    prove_rejection_path = run_dir / "final_dataset_sft_prove_rejections.jsonl"
     if rejected_sft_compute:
+        compact_rejections = _compact_final_dataset_payload(
+            {"samples": rejected_sft_compute},
+            run_dir=run_dir,
+        ).get("samples") or ()
         _write_jsonl(
-            run_dir / "final_dataset_sft_rejections.jsonl",
-            rejected_sft_compute,
+            compute_rejection_path,
+            compact_rejections,
         )
         enriched_payload["samples"] = [
             sample
@@ -7803,11 +10668,57 @@ def refresh_final_dataset_file(
         ]
         enriched_payload["sample_count"] = len(enriched_payload["samples"])
         enriched_payload["sft_filter"] = {
-            "mode": "formula_input_coverage_v1",
+            "mode": "formula_input_coverage_and_prove_delta_v1",
             "rejected_compute_count": len(rejected_sft_compute),
-            "rejection_path": str(run_dir / "final_dataset_sft_rejections.jsonl"),
+            "rejection_path": str(compute_rejection_path),
         }
-        _write_json(final_dataset_path, enriched_payload)
+    else:
+        # A refresh can turn every formerly rejected candidate into a valid
+        # SFT row.  Truncate the historical sidecar so downstream reports do
+        # not count stale rejections alongside the newly accepted samples.
+        _write_jsonl(compute_rejection_path, ())
+    if rejected_sft_prove:
+        compact_prove_rejections = _compact_final_dataset_payload(
+            {"samples": rejected_sft_prove},
+            run_dir=run_dir,
+        ).get("samples") or ()
+        _write_jsonl(
+            prove_rejection_path,
+            compact_prove_rejections,
+        )
+    else:
+        _write_jsonl(prove_rejection_path, ())
+    if rejected_sft_compute or rejected_sft_prove:
+        rejected = [*rejected_sft_compute, *rejected_sft_prove]
+        enriched_payload["samples"] = [
+            sample
+            for sample in enriched_payload.get("samples") or ()
+            if sample not in rejected
+        ]
+        enriched_payload["sample_count"] = len(enriched_payload["samples"])
+        sft_filter = dict(enriched_payload.get("sft_filter") or {})
+        sft_filter.update(
+            {
+                "mode": "formula_input_coverage_and_prove_delta_v1",
+                "rejected_compute_count": len(rejected_sft_compute),
+                "rejected_prove_count": len(rejected_sft_prove),
+                "prove_rejection_path": str(prove_rejection_path),
+            }
+        )
+        enriched_payload["sft_filter"] = sft_filter
+    else:
+        enriched_payload["sft_filter"] = {
+            "mode": "formula_input_coverage_and_prove_delta_v1",
+            "rejected_compute_count": 0,
+            "rejected_prove_count": 0,
+            "rejection_path": str(compute_rejection_path),
+            "prove_rejection_path": str(prove_rejection_path),
+        }
+    enriched_payload = _compact_final_dataset_payload(
+        enriched_payload,
+        run_dir=run_dir,
+    )
+    _write_json(final_dataset_path, enriched_payload)
     _write_final_dataset_markdown(
         final_dataset_path.with_suffix(".md"),
         json.loads(final_dataset_path.read_text(encoding="utf-8")).get("samples") or (),
@@ -7820,6 +10731,7 @@ def refresh_final_dataset_file(
         "reselected_candidates": bool(reselect_candidates),
         "filtered_duplicate_special_perp_count": filtered_duplicate_special_perp_count,
         "rejected_sft_compute_count": len(rejected_sft_compute),
+        "rejected_sft_prove_count": len(rejected_sft_prove),
         "reasoning_export": reasoning_export,
     }
 
@@ -8041,6 +10953,84 @@ def _final_minimized_prove_b_goals(
     }
 
 
+def _compact_prove_delta_ledger(
+    transition: ProveTransition | Mapping[str, Any],
+    *,
+    target_statement: str | None = None,
+) -> dict[str, Any]:
+    """Persist the small, causal part of a structural intervention.
+
+    ``prove_transitions.jsonl`` remains the complete audit log.  Final SFT
+    samples need only the action, its committed facts, the DDAR delta, and
+    the direct path to the exported A conclusion.  Keeping this compact
+    avoids embedding a second copy of a full solver proof tree per sample.
+    """
+    payload = transition.to_dict() if isinstance(transition, ProveTransition) else dict(transition)
+    actions = []
+    for action in payload.get("b_set_tokens") or ():
+        text = " ".join(str(item) for item in action if str(item)) if isinstance(action, (list, tuple)) else str(action)
+        if text:
+            actions.append(text if text.startswith("prove ") else f"prove {text}")
+
+    def compact_fact(item: Any) -> dict[str, Any]:
+        row = dict(item) if isinstance(item, Mapping) else {}
+        return {
+            key: row[key]
+            for key in (
+                "statement", "reason", "premises", "immediate_dependencies",
+                "support_dependencies", "support_equations", "direct_commit_statements",
+            )
+            if row.get(key) not in (None, (), [], "")
+        }
+
+    committed = [compact_fact(item) for item in payload.get("committed") or ()]
+    derived = [compact_fact(item) for item in payload.get("derived_a") or ()]
+    target = str(target_statement or payload.get("derived_a_statement") or "")
+    target_path = [
+        item for item in derived
+        if str(item.get("statement") or "") == target
+    ]
+    return {
+        "schema_version": "structural_delta_ledger_v1",
+        "ledger_id": "structural_delta:"
+        + str(payload.get("child_id") or "unknown")
+        + ":"
+        + hashlib.sha256(
+            json.dumps(payload.get("b_set_tokens") or (), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()[:16],
+        "b_actions": list(dict.fromkeys(actions)),
+        "committed_facts": committed,
+        "ddar_new_facts": derived,
+        "target_proof_path": target_path,
+        "parent_state_id": payload.get("parent_id"),
+        "child_state_id": payload.get("child_id"),
+    }
+
+
+def _structural_delta_ledger_records(
+    transitions: Iterable[ProveTransition],
+) -> tuple[dict[str, Any], ...]:
+    """Merge all DDAR conclusions caused by the same structural B action."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for transition in transitions:
+        item = _compact_prove_delta_ledger(transition)
+        ledger_id = str(item["ledger_id"])
+        target = grouped.setdefault(ledger_id, item)
+        for field in ("committed_facts", "ddar_new_facts"):
+            seen = {
+                str(fact.get("statement") or json.dumps(fact, sort_keys=True))
+                for fact in target.get(field) or ()
+                if isinstance(fact, Mapping)
+            }
+            for fact in item.get(field) or ():
+                key = str(fact.get("statement") or json.dumps(fact, sort_keys=True))
+                if key not in seen:
+                    seen.add(key)
+                    target[field].append(fact)
+        target["target_proof_path"] = []
+    return tuple(grouped[key] for key in sorted(grouped))
+
+
 def _final_prove_dataset_records(
     prove_samples: Iterable[dict[str, Any]],
     *,
@@ -8079,6 +11069,16 @@ def _final_prove_dataset_records(
                 proof=proof,
             )
         chain = " -> ".join((f"{{{', '.join(b_goals)}}}", statement)) if b_goals else statement
+        ledger = sample.get("delta_ledger") if isinstance(sample.get("delta_ledger"), Mapping) else {}
+        raw_sample = dict(sample)
+        raw_sample.pop("delta_ledger", None)
+        teaching_trace = sample.get("teaching_proof_trace")
+        intermediate_goals = [
+            str(item.get("statement") or "")
+            for item in (teaching_trace or {}).get("intermediate_steps", ())
+            if isinstance(item, Mapping) and item.get("statement")
+        ] if isinstance(teaching_trace, Mapping) else []
+        teaching_chain = [*list(b_goals), *intermediate_goals, raw_statement]
         records.append(
             {
                 "id": f"prove_{index:04d}",
@@ -8094,7 +11094,15 @@ def _final_prove_dataset_records(
                 "a_goal_raw": raw_statement,
                 "a_goal_rewrite": a_rewrite,
                 "b_goal_rewrite": b_rewrite,
-                "raw_sample": sample,
+                "delta_ledger_id": ledger.get("ledger_id"),
+                "teaching_proof_trace": teaching_trace,
+                "teaching_proof_chain": teaching_chain,
+                "teaching_proof_chain_display": " -> ".join(
+                    _prove_trace_statement_display(item)
+                    for item in teaching_chain
+                    if str(item)
+                ),
+                "raw_sample": raw_sample,
             }
         )
     return tuple(records)
@@ -8137,6 +11145,17 @@ def run_hybrid_generation(
     dsl_path = dsl_path.resolve()
     visual_hints_json = visual_hints_json.resolve()
     rules_path = rules_path.resolve()
+    # Refuse to begin a generation run when a formal rule can later enter a
+    # teaching trace without a registered natural-language explanation.
+    from newclid.data_generation.reasoning_graph import validate_rule_catalog
+
+    rule_template_check = validate_rule_catalog(rules_path)
+    if not bool(rule_template_check.get("complete")):
+        raise RuntimeError(
+            "formal DDAR rule template coverage is incomplete: "
+            f"missing_titles={rule_template_check.get('missing_rule_ids')}, "
+            f"missing_templates={rule_template_check.get('missing_template_rule_ids')}"
+        )
     raw_dsl = _strip_dsl_comments(dsl_path.read_text(encoding="utf-8-sig"))
     construction_dsl, original_goal = split_problem_dsl(raw_dsl)
 
@@ -8145,28 +11164,46 @@ def run_hybrid_generation(
     (inputs_dir / "construction.dsl").write_text(construction_dsl, encoding="utf-8")
     filtered_visual_path = inputs_dir / "visual_hints.filtered.json"
     _write_json(filtered_visual_path, _filtered_visual_payload(visual_hints_json))
-    # Build one effective visual skeleton at the run boundary.  Previously
-    # ``_build_solver`` augmented this hint set with DSL collinear edges, but
-    # the renderer still consumed the raw filtered file.  Consequently a
-    # premise such as ``coll a o b`` was usable by the solver but OA/AB were
-    # absent from the rendered figure.  Persist the canonical, DSL-augmented
-    # version and route every later consumer through it.
+    # Keep the conservative precompile-time hint set separate from the complete
+    # explicit DSL skeleton used for rendering.  The latter may contain metric
+    # constant/predicate edges which are safe to draw but should not alter the
+    # metric optimizer's coordinate objective.
     from newclid.formulations.problem import ProblemJGEX
 
     visual_problem = ProblemJGEX.from_text(f"{run_dir.name}\n{construction_dsl}")
-    hints = canonicalize_visual_hints(
+    source_hints = canonicalize_visual_hints(
         load_visual_hints(filtered_visual_path),
         visual_problem.points(),
         keep_unknown=False,
     )
-    hints = augment_visual_hints_from_problem(hints, visual_problem)
+    corrected_source_hints = canonicalize_visual_hints(
+        load_visual_hints(filtered_visual_path, apply_corrections=True),
+        visual_problem.points(),
+        keep_unknown=False,
+    )
+    precompile_hints = augment_visual_hints_from_problem(source_hints, visual_problem)
+    render_hints = augment_render_visual_hints_from_problem(
+        corrected_source_hints,
+        visual_problem,
+    )
+    hints = precompile_hints
+    precompile_visual_path = inputs_dir / "visual_hints.precompile.json"
+    _write_json(
+        precompile_visual_path,
+        {
+            "line_instances": [list(segment) for segment in precompile_hints.segments],
+            "point_coords": {
+                name: list(coords) for name, coords in precompile_hints.point_coords.items()
+            },
+        },
+    )
     effective_visual_path = inputs_dir / "visual_hints.effective.json"
     _write_json(
         effective_visual_path,
         {
-            "line_instances": [list(segment) for segment in hints.segments],
+            "line_instances": [list(segment) for segment in render_hints.segments],
             "point_coords": {
-                name: list(coords) for name, coords in hints.point_coords.items()
+                name: list(coords) for name, coords in render_hints.point_coords.items()
             },
         },
     )
@@ -8179,6 +11216,7 @@ def run_hybrid_generation(
         "dsl_path": str(dsl_path),
         "visual_hints_json": str(visual_hints_json),
         "filtered_visual_hints_json": str(filtered_visual_path),
+        "precompile_visual_hints_json": str(precompile_visual_path),
         "effective_visual_hints_json": str(effective_visual_path),
         "rules_path": str(rules_path),
         "original_goal": original_goal,
@@ -8221,6 +11259,19 @@ def run_hybrid_generation(
     # freezes base-direct eligibility against later state-specific closures.
     root_base_direct_certificates: tuple[dict[str, Any], ...] = ()
 
+    def render_before_ddar(proof: Any, output_dir: Path) -> None:
+        _set_run_phase(run_dir, "rendering")
+        try:
+            _render_hybrid_proof_state(
+                proof,
+                hints=render_hints,
+                output_dir=output_dir,
+                state_id="materialized",
+                construction_dsl=construction_dsl,
+            )
+        finally:
+            _set_run_phase(run_dir, "generation")
+
     root_materialized = _materialize_state(
         construction_dsl=construction_dsl,
         hints=hints,
@@ -8235,19 +11286,15 @@ def run_hybrid_generation(
         probe_config=probe_config,
         allow_partial_ddar=allow_partial_ddar,
         ddar_recovery_max_rounds=ddar_recovery_max_rounds,
+        pre_ddar_render=(
+            (lambda proof: render_before_ddar(
+                proof,
+                run_dir / STATE_DIR_NAME / ROOT_NODE_ID,
+            ))
+            if render
+            else None
+        ),
     )
-    if render:
-        _set_run_phase(run_dir, "rendering")
-        try:
-            _render_hybrid_proof_state(
-                root_materialized.solver.proof,
-                hints=hints,
-                output_dir=run_dir / STATE_DIR_NAME / ROOT_NODE_ID,
-                state_id="materialized",
-                construction_dsl=construction_dsl,
-            )
-        finally:
-            _set_run_phase(run_dir, "generation")
     candidate_universe = (
         tuple(
             sorted(
@@ -8293,18 +11340,6 @@ def run_hybrid_generation(
         node_id = _node_id(action_log)
         node_dir = run_dir / STATE_DIR_NAME / node_id
         proof = materialized.solver.proof
-        if render:
-            _set_run_phase(run_dir, "rendering")
-            try:
-                _render_hybrid_proof_state(
-                    proof,
-                    hints=hints,
-                    output_dir=node_dir,
-                    state_id="materialized",
-                    construction_dsl=construction_dsl,
-                )
-            finally:
-                _set_run_phase(run_dir, "generation")
         fingerprint = proof_state_fingerprint(proof).digest
         seen_fingerprints.setdefault(fingerprint, node_id)
 
@@ -8427,9 +11462,14 @@ def run_hybrid_generation(
                         )
                         if isinstance(item, Mapping)
                     )
+                compute_dir = node_dir / "compute"
                 _write_json(
-                    node_dir / "compute" / "intervention.json",
-                    intervention_cache.to_dict(),
+                    compute_dir / "intervention.json",
+                    _compact_intervention_payload(
+                        intervention_cache,
+                        catalog_path=compute_dir / COMPUTE_EVIDENCE_CATALOG_NAME,
+                        catalog_hint=COMPUTE_EVIDENCE_CATALOG_NAME,
+                    ),
                 )
             return intervention_cache
 
@@ -8489,17 +11529,27 @@ def run_hybrid_generation(
                 origin_state_id=node_id,
                 structural_action_log=action_log,
             )
-        _write_jsonl(
-            node_dir / "compute" / "candidates_all.jsonl",
-            (candidate.to_dict() for candidate in all_candidates),
+        compute_dir = node_dir / "compute"
+        catalog_path = compute_dir / COMPUTE_EVIDENCE_CATALOG_NAME
+        all_candidate_rows = _compact_candidate_rows_for_persistence(
+            all_candidates,
+            catalog_path=catalog_path,
+            catalog_hint=COMPUTE_EVIDENCE_CATALOG_NAME,
         )
+        new_candidate_ids = {candidate.candidate_id for candidate in new_candidates}
+        new_candidate_rows = [
+            row for row in all_candidate_rows
+            if str(row.get("candidate_id") or "") in new_candidate_ids
+        ]
+        _write_jsonl(compute_dir / "candidates_all.jsonl", all_candidate_rows)
+        _write_jsonl(compute_dir / "candidates_new.jsonl", new_candidate_rows)
         _write_jsonl(
-            node_dir / "compute" / "candidates_new.jsonl",
-            (candidate.to_dict() for candidate in new_candidates),
-        )
-        _write_jsonl(
-            node_dir / "compute" / "candidates_suppressed.jsonl",
-            suppressed,
+            compute_dir / "candidates_suppressed.jsonl",
+            _compact_suppressed_candidate_rows(
+                suppressed,
+                catalog_path=catalog_path,
+                catalog_hint=COMPUTE_EVIDENCE_CATALOG_NAME,
+            ),
         )
         if validate_compute_with_base:
             prefix_goals = tuple(
@@ -8921,7 +11971,28 @@ def run_hybrid_generation(
             if result.status == CandidateStatus.PROVED
             and tuple(result.candidate_tokens)[:1] == ("perp",)
         ]
-        proved_results_for_b_set = proved_results_all
+        # Explore only structural actions that are actually requested by a
+        # compute candidate at this node.  Feeding every semantically true
+        # angle alias into one batch both obscures the causal B boundary and
+        # lets unrelated aliases jointly create a DDAR conclusion.
+        requested_structural_actions: set[tuple[str, ...]] = set()
+        for candidate in (*all_candidates, *new_candidates):
+            for action in _final_structural_prefix(candidate):
+                tokens = tuple(str(item) for item in action.split())
+                if tokens[:1] == ("prove",):
+                    tokens = tokens[1:]
+                if tokens:
+                    requested_structural_actions.add(tokens)
+        proved_results_for_b_set = [
+            result
+            for result in proved_results_all
+            if tuple(result.candidate_tokens) in requested_structural_actions
+        ]
+        if not proved_results_for_b_set:
+            # Retain broad discovery only when no compute candidate supplied
+            # a structural dependency.  This is diagnostic exploration, not
+            # the normal teaching-data path.
+            proved_results_for_b_set = proved_results_all
         result_by_statement = {
             statement_text: result
             for result in proved_results_all
@@ -8980,6 +12051,10 @@ def run_hybrid_generation(
                     "status": "planned",
                     "action_group": exploration_group,
                     "proved_b_count": len(proved_results_for_b_set),
+                    "requested_structural_actions": [
+                        list(action)
+                        for action in sorted(requested_structural_actions)
+                    ],
                     "round_timeout": round_timeout,
                     "initial_timeout": initial_timeout,
                     "allow_partial_ddar": allow_partial_ddar,
@@ -9130,6 +12205,14 @@ def run_hybrid_generation(
                     probe_config=probe_config,
                     allow_partial_ddar=allow_partial_ddar,
                     ddar_recovery_max_rounds=ddar_recovery_max_rounds,
+                    pre_ddar_render=(
+                        (lambda child_proof: render_before_ddar(
+                            child_proof,
+                            child_dir,
+                        ))
+                        if render
+                        else None
+                    ),
                 )
                 child_fingerprint = proof_state_fingerprint(
                     child_materialized.solver.proof
@@ -9142,6 +12225,16 @@ def run_hybrid_generation(
                 )
             derived_a = spec.get("derived_a")
             derived_a_statement = spec.get("derived_a_statement")
+            source_b = tuple(str(item) for item in spec.get("source_b") or ())
+            teaching_proof_trace = None
+            if isinstance(derived_a, Mapping) and source_b:
+                teaching_proof_trace = _build_teaching_proof_trace(
+                    derived=derived_a,
+                    source_b=source_b,
+                    result_by_statement=result_by_statement,
+                    child_proof=child_materialized.solver.proof,
+                    action_group=action_group,
+                )
             chain_display = _prove_transition_display(
                 action_group,
                 str(derived_a_statement) if derived_a_statement else None,
@@ -9160,12 +12253,13 @@ def run_hybrid_generation(
                 action_goal=chain_display,
                 b_set_tokens=action_group,
                 derived_a_statement=str(derived_a_statement) if derived_a_statement else None,
-                source_b=tuple(str(item) for item in spec.get("source_b") or ()),
+                source_b=source_b,
                 chain_display=chain_display,
                 committed=child_materialized.last_committed,
                 derived_a=(derived_a,) if isinstance(derived_a, dict) else (),
                 child_proof_fingerprint=child_fingerprint,
                 merged_into_node_id=merged_into,
+                teaching_proof_trace=teaching_proof_trace,
             )
             transitions.append(transition)
             for derived in transition.derived_a:
@@ -9197,7 +12291,12 @@ def run_hybrid_generation(
                     "normalized_b_goals": list(normalized_b_goals),
                     "b_goal_rewrite": b_goal_rewrite,
                     "chain_display": chain_display,
+                    "teaching_proof_trace": teaching_proof_trace,
                     "structural_action_log": child_action_log,
+                    "delta_ledger_id": _compact_prove_delta_ledger(
+                        transition,
+                        target_statement=raw_a_statement,
+                    ).get("ledger_id"),
                 }
                 prove_samples.append(prove_sample)
                 _append_jsonl(run_dir / "prove_samples.jsonl", prove_sample)
@@ -9244,6 +12343,10 @@ def run_hybrid_generation(
         _write_jsonl(
             run_dir / "prove_transitions.jsonl",
             (transition.to_dict() for transition in transitions),
+        )
+        _write_jsonl(
+            run_dir / "structural_delta_ledgers.jsonl",
+            _structural_delta_ledger_records(transitions),
         )
         _write_jsonl(run_dir / "prove_samples.jsonl", prove_samples)
         final_records = (

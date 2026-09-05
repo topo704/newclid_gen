@@ -27,6 +27,13 @@ TOPOLOGY_PREDICATES: frozenset[str] = frozenset(
     }
 )
 
+# The SFT-safe coordinate authority is deliberately narrower than the full
+# topology vocabulary.  It describes only point order, ray direction and
+# triangle orientation in the supplied diagram.
+TRUSTED_COORDINATE_TOPOLOGY_PREDICATES: frozenset[str] = frozenset(
+    {"between", "same_ray", "opp_ray", "sameclock"}
+)
+
 
 @dataclass(frozen=True)
 class SymbolicFallbackConfig:
@@ -52,6 +59,41 @@ class CoordinatePriorReport:
 
 def is_topology_statement(statement: "Statement") -> bool:
     return statement.predicate.NAME in TOPOLOGY_PREDICATES
+
+
+def trusted_coordinate_topology_statement(statement: "Statement") -> bool:
+    """Return whether ``statement`` may cite audited input coordinates.
+
+    This must never become a general numerical-proof escape hatch: every
+    point must have had an explicit coordinate in the original DSL and the
+    predicate must be an allowed topology predicate.  In particular, numeric
+    eqratio/eqangle/simtri candidates and constructed auxiliary points remain
+    ineligible.
+    """
+
+    dep_graph = statement.dep_graph
+    if not bool(getattr(dep_graph, "trusted_coordinate_topology_enabled", False)):
+        return False
+    if statement.predicate.NAME not in TRUSTED_COORDINATE_TOPOLOGY_PREDICATES:
+        return False
+    trusted_names = {
+        str(name).lower()
+        for name in getattr(dep_graph, "trusted_coordinate_topology_point_names", set())
+    }
+    point_names = {
+        str(getattr(point, "name", "")).lower()
+        for point in statement.args
+        if getattr(point, "name", None) is not None
+    }
+    if not point_names or not point_names <= trusted_names:
+        return False
+    try:
+        if not statement.check_numerical():
+            return False
+    except Exception:
+        return False
+    dep_graph.trusted_coordinate_topology_statements.add(statement.to_str())
+    return True
 
 
 def fallback_correctness_policy_enabled(dep_graph: "DependencyGraph") -> bool:

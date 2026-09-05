@@ -161,6 +161,10 @@ def _filtered_visual(problem_dir: Path, run_id: str) -> Path:
             "line_instances": payload.get("line_instances", []),
             "point_coords": payload.get("point_coords", {}),
         }
+        if "yolo_audit_correction" in payload:
+            filtered["yolo_audit_correction"] = payload["yolo_audit_correction"]
+        if "correction" in payload:
+            filtered["correction"] = payload["correction"]
     else:
         result = _read_json(problem_dir / "result.json")
         filtered = {
@@ -181,8 +185,36 @@ def _kill_tree(process: subprocess.Popen[str]) -> None:
             stderr=subprocess.DEVNULL,
             check=False,
         )
-    else:
-        os.killpg(process.pid, signal.SIGTERM)
+        return
+
+    # ``start_new_session=True`` below makes the child PID the process-group
+    # ID.  Resolve the PGID anyway so cleanup remains correct if the child
+    # implementation changes, and treat an already-exited child as a normal
+    # timeout race rather than turning the batch item into a failure.
+    try:
+        pgid = os.getpgid(process.pid)
+    except ProcessLookupError:
+        return
+
+    # Never send a group signal to the batch runner's own process group.  This
+    # is a fail-safe for a malformed Popen configuration.
+    if pgid == os.getpgrp():
+        process.terminate()
+        return
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
 
 
 def _manifest(run_dir: Path) -> dict[str, Any]:
@@ -305,10 +337,10 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
         "--closure-mode", args.closure_mode,
         "--closure-max-rounds", str(args.closure_max_rounds),
         "--ddar-recovery-max-rounds", str(args.ddar_recovery_max_rounds),
-        "--render",
         "--no-allow-partial-ddar",
         "--python-executable", str(args.python_executable),
     ]
+    command.append("--render" if args.render else "--no-render")
     if args.base_replay:
         command.extend(("--validate-compute-with-base", "--replay-timeout", str(args.replay_timeout)))
     else:
@@ -318,14 +350,21 @@ def _run_one(problem_dir: Path, args: argparse.Namespace) -> dict[str, Any]:
     with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open(
         "w", encoding="utf-8"
     ) as stderr:
-        process = subprocess.Popen(
-            command,
-            cwd=str(REPO_ROOT),
-            stdout=stdout,
-            stderr=stderr,
-            text=True,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-        )
+        popen_kwargs = {
+            "cwd": str(REPO_ROOT),
+            "stdout": stdout,
+            "stderr": stderr,
+            "text": True,
+            "creationflags": (
+                subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+            ),
+        }
+        if os.name != "nt":
+            # Put each generation subprocess and all of its descendants in a
+            # private session/process group so timeout cleanup cannot affect
+            # the batch runner or sibling problems.
+            popen_kwargs["start_new_session"] = True
+        process = subprocess.Popen(command, **popen_kwargs)
         timed_out = False
         timeout_phase: str | None = None
         generation_elapsed = 0.0
@@ -406,6 +445,10 @@ def _read_samples(run_dir: Path) -> tuple[list[dict[str, Any]], str]:
 
 
 def _chain(sample: dict[str, Any]) -> str:
+    if sample.get("type") == "prove":
+        teaching_chain = sample.get("teaching_proof_chain_display")
+        if isinstance(teaching_chain, str) and teaching_chain.strip():
+            return teaching_chain
     chain = sample.get("chain_display")
     if isinstance(chain, str) and chain.strip():
         return chain
@@ -548,6 +591,12 @@ def main() -> None:
         help="Extra DDAR saturation attempts after a timed-out DDAR pass.",
     )
     parser.add_argument("--replay-timeout", type=int, default=1800)
+    parser.add_argument(
+        "--render",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Render materialized visual states; enabled by default for backward compatibility.",
+    )
     parser.add_argument(
         "--base-replay",
         action=argparse.BooleanOptionalAction,

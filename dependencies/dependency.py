@@ -6,6 +6,7 @@ if TYPE_CHECKING:
     from newclid.statement import Statement
 
 NUMERICAL_CHECK = "Numerical Check"
+DIAGRAM_TOPOLOGY = "DiagramTopology[trusted_problem_coordinates]"
 IN_PREMISES = "Premise"
 TRIVIAL = "Trivial"
 NUMERIC_COMPUTE = "NumericCompute"

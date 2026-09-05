@@ -868,6 +868,56 @@ def _emit_shape_area_formulas(pool: FormulaPool, dep_graph: Any) -> None:
         _emit_polygon_area_split(pool, dep_graph, "quadrilateral", points, statement)
 
 
+def _emit_midpoint_area_halving(pool: FormulaPool, dep_graph: Any) -> None:
+    """Turn DDAR's midpoint equal/split-area pair into a replayable bridge."""
+
+    if sp is None:
+        return
+    equal_by_key: dict[tuple[str, str, str, str], Any] = {}
+    split_by_key: dict[tuple[str, str, str, str], Any] = {}
+    for statement in tuple(dep_graph.hyper_graph):
+        if len(statement.args) < 4:
+            continue
+        name = statement.predicate.NAME
+        if name not in {"midpoint_equal_area", "midpoint_split_area"}:
+            continue
+        r, p, m, q = statement.args[:4]
+        key = (r.name, p.name, m.name, q.name)
+        if name == "midpoint_equal_area":
+            equal_by_key[key] = statement
+        else:
+            split_by_key[key] = statement
+
+    for key in sorted(set(equal_by_key) & set(split_by_key)):
+        r_name, p_name, m_name, q_name = key
+        equal_statement = equal_by_key[key]
+        split_statement = split_by_key[key]
+        r, p, m, q = equal_statement.args[:4]
+        whole = area_symbol("triangle", r, p, q)
+        source_statements = _statement_texts((equal_statement, split_statement))
+        for half, half_points in (
+            (area_symbol("triangle", r, p, m), (r_name, p_name, m_name)),
+            (area_symbol("triangle", r, m, q), (r_name, m_name, q_name)),
+        ):
+            equation = sp.Eq(half, whole / 2, evaluate=False)
+            _add_formula(
+                pool,
+                name="midpoint_area_halving",
+                equation=equation,
+                structural_dependencies=("midpoint_equal_area", "midpoint_split_area"),
+                source_statements=source_statements,
+                allowed_output_domains=("area",),
+                metadata={
+                    "center_or_vertex": r_name,
+                    "segment_start": p_name,
+                    "midpoint": m_name,
+                    "segment_end": q_name,
+                    "whole_triangle": [r_name, p_name, q_name],
+                    "half_triangle": list(half_points),
+                },
+            )
+
+
 def build_cross_domain_formula_pool(dep_graph: Any) -> FormulaPool:
     """Instantiate cross-domain formulas over visible triangles and shape loops."""
 
@@ -894,6 +944,7 @@ def build_cross_domain_formula_pool(dep_graph: Any) -> FormulaPool:
         )
         _emit_right_triangle_trig(pool, dep_graph, triangle, points)
     _emit_shape_area_formulas(pool, dep_graph)
+    _emit_midpoint_area_halving(pool, dep_graph)
     _emit_premise_metric_formulas(pool, dep_graph)
     hydrate_formula_pool_provenance(pool, dep_graph)
     return pool

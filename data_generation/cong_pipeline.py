@@ -174,6 +174,7 @@ def _build_solver(
             carrier_parameterization=True,
         )
         .with_metric_candidate_validation(enabled=True)
+        .with_trusted_coordinate_topology(enabled=True)
     )
     return problem, builder, builder.build(max_attempts=metric_max_attempts)
 

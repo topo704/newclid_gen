@@ -59,14 +59,33 @@ def _json_dump(path: Path, payload: Any) -> None:
     )
 
 
-def _filtered_visual_payload(path: Path) -> dict[str, Any]:
+def _filtered_visual_payload(
+    path: Path,
+    *,
+    apply_corrections: bool = False,
+) -> dict[str, Any]:
+    if apply_corrections:
+        hints = load_visual_hints(path, apply_corrections=True)
+        return {
+            "line_instances": [list(segment) for segment in hints.segments],
+            "point_coords": {
+                name: list(coords) for name, coords in hints.point_coords.items()
+            },
+        }
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
         raise ValueError(f"visual hints JSON must be an object: {path}")
-    return {
+    filtered: dict[str, Any] = {
         "line_instances": payload.get("line_instances", []),
         "point_coords": payload.get("point_coords", {}),
     }
+    # Preserve release-level correction metadata for the rendering boundary.
+    # It is still ignored by ``load_visual_hints`` unless the caller explicitly
+    # opts into ``apply_corrections=True``.
+    for key in ("yolo_audit_correction", "correction"):
+        if key in payload:
+            filtered[key] = payload[key]
+    return filtered
 
 
 def _append_jsonl(path: Path, payload: Any) -> None:

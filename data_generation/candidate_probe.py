@@ -735,6 +735,7 @@ def probe_angle_candidate(
     *,
     config: dict[str, Any] | None = None,
     require_numerical_check: bool = True,
+    allow_existing_goal: bool = False,
 ) -> CandidateProbeResult:
     """Probe an angle3_eq or shared-vertex perp in a private angle system."""
 
@@ -776,6 +777,12 @@ def probe_angle_candidate(
 
     before = proof_state_fingerprint(proof_state)
     workspace = CandidateWorkspace.from_proof_state(proof_state, tokens)
+    # Auditing a fact that DDAR has already materialized must not use that
+    # fact itself as an input equation.  The shallow workspace copy normally
+    # shares the graph mapping, so detach it before removing the queried goal.
+    # This is intentionally local to the probe and never mutates the proof.
+    if allow_existing_goal:
+        workspace.dep_graph.hyper_graph = dict(workspace.dep_graph.hyper_graph)
     workspace_proof = workspace.proof_view(proof_state)
     workspace_goal = Statement.from_tokens(tokens, workspace.dep_graph)
     if workspace_goal is None:
@@ -805,8 +812,6 @@ def probe_angle_candidate(
         relevant_names=relevant_names,
         config=effective_config,
         debug_enabled=True,
-        algebraic_manipulator=workspace.ar,
-        reject_direct_relation=True,
         allow_graph_writes=False,
     )
     target = build_angle_target(ctx)
@@ -820,7 +825,7 @@ def probe_angle_candidate(
             after.digest,
         )
 
-    if goal in proof_state.dep_graph.hyper_graph:
+    if goal in proof_state.dep_graph.hyper_graph and not allow_existing_goal:
         after = proof_state_fingerprint(proof_state)
         return CandidateProbeResult(
             candidate_tokens=tokens,
@@ -831,6 +836,9 @@ def probe_angle_candidate(
             state_fingerprint_after=after.digest,
             debug={"duplicate_reason": "candidate_already_in_dependency_graph"},
         )
+
+    if allow_existing_goal:
+        workspace.dep_graph.hyper_graph.pop(workspace_goal, None)
 
     closure = run_angle_closure(ctx)
     after = proof_state_fingerprint(proof_state)

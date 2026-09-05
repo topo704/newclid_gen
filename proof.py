@@ -15,6 +15,7 @@ from newclid.construction_validation import (
 )
 from newclid.formulations.clause import Clause, translate_sentence
 from newclid.dependencies.dependency_graph import DependencyGraph
+from newclid.dependencies.visible_segment_bridge import visible_segments_for_predicate
 from newclid.dependencies.symbols import Point
 from newclid.numerical.draw_figure import init_figure
 from newclid.numerical.geometries import (
@@ -201,6 +202,11 @@ def _visible_edges_from_construction(construction: Clause) -> list[tuple[str, st
         }:
             pts = outputs if len(outputs) >= 4 else args
             add_cycle(pts[:4])
+        elif name in {"midp", "midpoint"}:
+            # Midpoint constructions are explicit geometric skeleton facts,
+            # not merely metric DDAR facts.  Keep both half-segments and the
+            # parent segment available to the renderer/dependency graph.
+            edges.extend(visible_segments_for_predicate(name, args))
     return edges
 
 
@@ -432,6 +438,7 @@ class ProofState:
         *,
         rng: "Generator",
         allow_metric_candidate_acceleration: bool = False,
+        trusted_coordinate_topology: bool = False,
     ) -> ProofState:
         """Build a problem into a Proof state object."""
 
@@ -458,6 +465,12 @@ class ProofState:
                 _runner_phase_event("proof_attempt_start", attempt=attempt_index)
                 proof = ProofState(rng=rng, defs=defsJGEX)
                 proof.dep_graph.use_visual_segments = use_visual_segments
+                if trusted_coordinate_topology:
+                    proof.dep_graph.trusted_coordinate_topology_enabled = True
+                    proof.dep_graph.trusted_coordinate_topology_point_names = {
+                        name.lower()
+                        for name in explicit_coordinate_point_names(problemJGEX)
+                    }
                 if visible_segments:
                     proof.dep_graph.add_visible_segments(visible_segments)
                 if metric_builder_config is not None and metric_builder_config.enabled:

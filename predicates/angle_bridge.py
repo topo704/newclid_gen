@@ -243,15 +243,21 @@ def _add_bridge_with_why(dep_graph, tokens: tuple[str, ...], suffix: str, why: t
 
 
 def _ensure_numeric_stmt(dep_graph, tokens: tuple[str, ...]):
-    from newclid.dependencies.dependency import NUMERICAL_CHECK
+    from newclid.dependencies.dependency import DIAGRAM_TOPOLOGY, NUMERICAL_CHECK
     from newclid.statement import Statement
+    from newclid.symbolic_fallback import trusted_coordinate_topology_statement
 
     stmt = Statement.from_tokens(tokens, dep_graph)
     if stmt is None or not stmt.check_numerical():
         return None
     if stmt not in dep_graph.hyper_graph:
         try:
-            Dependency.mk(stmt, NUMERICAL_CHECK, tuple()).add()
+            reason = (
+                DIAGRAM_TOPOLOGY
+                if trusted_coordinate_topology_statement(stmt)
+                else NUMERICAL_CHECK
+            )
+            Dependency.mk(stmt, reason, tuple()).add()
         except Exception:
             return None
     return stmt
