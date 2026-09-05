@@ -14,6 +14,7 @@ from newclid.data_generation.candidate_probe import (
     CandidateStatus,
     _eqratio_is_nontrivial,
     enumerate_generation_candidates,
+    probe_angle_candidate,
     probe_candidate,
 )
 from newclid.data_generation.cong_pipeline import (
@@ -217,6 +218,10 @@ def _commit_proved_candidates(
                 "commit_mode": commit_mode,
                 "support_dependencies": result.support_dependencies,
                 "support_equations": result.support_equations,
+                "support_equation_metadata": result.debug.get(
+                    "support_equation_metadata"
+                )
+                or (),
                 "target_expr": result.target_expr,
                 "metric_verified_perp": metric_verified_perp,
                 "direct_commit_statements": sorted(
@@ -309,8 +314,12 @@ def _collect_derived_a(
             memo=memo,
             visiting=set(),
         )
-        if not sources:
-            continue
+        # Keep an action-round DDAR conclusion even when the legacy graph
+        # cannot trace it to a committed B.  It is crucial diagnostics: an
+        # empty ``source_b`` means the action merely re-triggered a rule whose
+        # actual premises were already present, so it must *not* become a
+        # causal teaching transition, but its equation certificate must remain
+        # visible for fixing root closure.
         dependency = proof.dep_graph.hyper_graph[statement]
         dependency_reason = str(dependency.reason)
         rejection_reason = _solver_only_a_rejection(dependency_reason)
@@ -329,11 +338,12 @@ def _collect_derived_a(
                 }
             )
             continue
-        if (
-            is_semantically_known_before is not None
-            and is_semantically_known_before(statement)
-        ):
-            continue
+        # A numerical/alias cache may already recognise this statement, but
+        # when it was *newly materialized after a committed B action* it is
+        # still the causal DDAR delta that downstream compute/prove samples
+        # must expose.  Suppressing it here erased e.g. the newly derived
+        # ``perp b c b o`` in geoqa_5617 and made the structural action appear
+        # to have no effect.
         if (
             allowed_predicates is not None
             and statement.predicate.NAME not in allowed_predicates
@@ -345,16 +355,46 @@ def _collect_derived_a(
         if summary_key in seen_summary_keys:
             continue
         seen_summary_keys.add(summary_key)
-        rows.append(
-            {
+        row: dict[str, Any] = {
                 "round": round_index,
                 "statement": statement.to_str(),
                 "predicate": statement.predicate.NAME,
                 "reason": dependency_reason,
                 "immediate_dependencies": sorted(item.to_str() for item in dependency.why),
                 "source_b": sorted(source.to_str() for source in sources),
-            }
-        )
+        }
+        # DDAR's legacy angle table only retains the selected dependency
+        # leaves.  Re-query the frozen angle system with the conclusion
+        # removed, so the delta records the actual minimal angle equations
+        # rather than the opaque label "Angle Chasing".
+        if (
+            dependency_reason in {"Angle Chasing", "Ratio Chasing"}
+            and statement.predicate.NAME in {"angle3_eq", "perp"}
+        ):
+            try:
+                audited = probe_angle_candidate(
+                    proof,
+                    (statement.predicate.NAME,)
+                    + tuple(statement.predicate.to_tokens(statement.args)),
+                    config={"llm_include_premises": True},
+                    require_numerical_check=False,
+                    allow_existing_goal=True,
+                )
+            except Exception as exc:
+                row["equation_certificate_error"] = type(exc).__name__
+            else:
+                if audited.status == CandidateStatus.PROVED:
+                    row["support_equations"] = list(audited.support_equations)
+                    metadata = audited.debug.get("support_equation_metadata")
+                    if metadata:
+                        row["support_equation_metadata"] = metadata
+                    if audited.support_dependencies:
+                        row["support_dependencies"] = list(
+                            audited.support_dependencies
+                        )
+                else:
+                    row["equation_certificate_status"] = audited.status.value
+        rows.append(row)
     if rejection_log_path is not None and rejected_rows:
         rejection_log_path.parent.mkdir(parents=True, exist_ok=True)
         with rejection_log_path.open("a", encoding="utf-8") as handle:

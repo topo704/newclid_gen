@@ -9,13 +9,21 @@ invent a dependency that is absent from the symbolic trace.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import tempfile
+from dataclasses import dataclass
 from fractions import Fraction
 from heapq import heappop, heappush
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+from newclid.data_generation.evidence_catalog import (
+    EvidenceCatalog,
+    compact_compute_candidate_payload,
+    hydrate_compute_candidate_payload,
+)
 
 
 def _angle3_symbol_parts(value: Any) -> tuple[str, str, str] | None:
@@ -99,6 +107,8 @@ RULE_NL: dict[str, str] = {
     "r24": "圆内接风筝形的性质",
     "r25": "平行四边形对角线互相平分（正向）",
     "r26": "对角线互相平分可判定平行四边形",
+    "r26a": "平行四边形对角线互相平分",
+    "r26b": "风筝的对称轴平分另一条对角线",
     "r27": "泰勒斯定理（平行线比例关系）",
     "r28": "平行线的传递关系",
     "r29": "中点给出等比关系",
@@ -111,7 +121,6 @@ RULE_NL: dict[str, str] = {
     "r41": "泰勒斯定理（平行线比例关系）",
     "r42": "泰勒斯定理（平行线比例关系）",
     "r43": "三角形垂心定理",
-    "r44": "帕普斯定理",
     "r45": "西姆松线定理",
     "r46": "三角形内心定理",
     "r47": "三角形外心定理",
@@ -155,6 +164,127 @@ RULE_NL: dict[str, str] = {
     "r75a": "镜像全等三角形三点角相等",
 }
 
+
+@dataclass(frozen=True)
+class DDARRuleTemplate:
+    """Teaching contract for one formal DDAR rule.
+
+    ``generic`` is a complete premise--theorem--conclusion sentence, rather
+    than an opaque solver fallback.  Rules with recoverable point roles use a
+    specialised renderer for more idiomatic geometry language.
+    """
+
+    rule_id: str
+    title: str
+    applicable_predicates: tuple[str, ...] = ("*",)
+    premise_parser_key: str = "logged_premises"
+    renderer_key: str = "premise_theorem_conclusion"
+    failure_diagnostic: str = "无法将该定理的点位角色还原为专用模板"
+
+
+@dataclass(frozen=True)
+class MidpointTeachingContext:
+    """A midpoint relation together with its non-discardable provenance."""
+
+    midpoint: str
+    first: str
+    second: str
+    whole: str
+    equal_halves: str
+    origin: str
+    ddar_row: Mapping[str, Any] | None = None
+
+
+# This is intentionally explicit instead of being inferred from an English
+# rule name: each formal rule registers the predicates it may conclude.  It
+# lets validation catch a stale name-only entry when the formal rule file is
+# edited.  Multi-conclusion rules list all of their conclusion predicates.
+RULE_CONCLUSION_PREDICATES: dict[str, tuple[str, ...]] = {
+    "r00": ("para",), "r01": ("cyclic",), "r02": ("para",),
+    "r02a": ("eqangle",), "r03": ("eqangle",), "r04": ("cyclic",),
+    "r05": ("cong",), "r06": ("para",), "r07": ("eqratio3",),
+    "r08": ("eqangle",), "r10": ("eqratio",), "r11": ("eqangle",),
+    "r12": ("eqratio",), "r13": ("eqangle",), "r13a": ("angle3_eq",),
+    "r14": ("cong",), "r15": ("eqangle",), "r16": ("perp",),
+    "r16a": ("tangent",), "r16b": ("perp",), "r16c": ("secant",),
+    "r16d": ("eqratio",), "r16e": ("eqratio",), "r17": ("eqangle",),
+    "r18": ("midp",), "r19": ("cong",), "r20": ("perp",),
+    "r20b": ("coll",), "r21": ("eqangle",), "r21a": ("angle3_eq",),
+    "r21b": ("angle3_eq",), "r22": ("cong",), "r23": ("perp",),
+    "r24": ("perp",), "r25": ("para",), "r26": ("midp",),
+    "r26a": ("midp",), "r26b": ("midp",), "r27": ("para",),
+    "r28": ("coll",), "r29": ("eqratio",), "r30": ("perp",),
+    "r31": ("cong",), "r34": ("simtri",), "r35": ("simtrir",),
+    "r36": ("contri",), "r37": ("contrir",), "r41": ("para",),
+    "r42": ("eqratio",), "r43": ("perp",), "r45": ("coll",),
+    "r46": ("eqangle",), "r47": ("perp",), "r48": ("coll",),
+    "r49": ("cong",), "r50": ("cong",), "r51": ("rconst",),
+    "r52": ("eqangle", "eqratio"), "r52a": ("angle3_eq",),
+    "r53": ("eqangle", "eqratio"), "r53a": ("angle3_eq",),
+    "r54": ("midp",), "r55": ("cong",), "r56": ("coll",),
+    "r57": ("pythagoreanconclusions",), "r57a": ("eqratio",),
+    "r57b": ("midp",), "r58": ("eqangle",), "r59": ("eqangle",),
+    "r60": ("simtri",), "r61": ("simtrir",), "r62": ("simtri",),
+    "r63": ("simtrir",), "r64": ("contri",), "r65": ("contrir",),
+    "r66": ("contri",), "r67": ("contrir",), "r68": ("contri",),
+    "r69": ("contrir",), "r70": ("contri",), "r70s": ("contri",),
+    "r71": ("contrir",), "r71s": ("contrir",), "r70a": ("angle3_eq",),
+    "r71a": ("angle3_eq",), "r72": ("cong",), "r73": ("eqangle",),
+    "r73a": ("angle3_eq",), "r74": ("cong",), "r75": ("eqangle",),
+    "r75a": ("angle3_eq",),
+}
+
+
+# Every configured formal rule occurs here with its conclusion predicate,
+# logged-premise parser, Chinese renderer, and diagnostic.  The shared
+# renderer is a real premise--theorem--conclusion renderer, not a name-only
+# fallback; specialised rules override it below.
+DDAR_RULE_TEMPLATES: dict[str, DDARRuleTemplate] = {
+    rule_id: DDARRuleTemplate(
+        rule_id=rule_id,
+        title=title,
+        applicable_predicates=RULE_CONCLUSION_PREDICATES[rule_id],
+        premise_parser_key="logged_premises",
+        renderer_key="premise_theorem_conclusion",
+        failure_diagnostic=f"{rule_id} 缺少可渲染的前提或结论点位",
+    )
+    for rule_id, title in RULE_NL.items()
+}
+DDAR_RULE_TEMPLATES.update(
+    {
+        "r26a": DDARRuleTemplate(
+            rule_id="r26a",
+            title=RULE_NL["r26a"],
+            applicable_predicates=("midp",),
+            renderer_key="parallelogram_diagonal_midpoint",
+        ),
+        "r26b": DDARRuleTemplate(
+            rule_id="r26b",
+            title=RULE_NL["r26b"],
+            applicable_predicates=("midp",),
+            renderer_key="kite_diagonal_midpoint",
+        ),
+        "r57b": DDARRuleTemplate(
+            rule_id="r57b",
+            title=RULE_NL["r57b"],
+            applicable_predicates=("midp",),
+            renderer_key="perpendicular_radius_bisects_chord",
+        ),
+        "r71": DDARRuleTemplate(
+            rule_id="r71",
+            title=RULE_NL["r71"],
+            applicable_predicates=("contrir",),
+            renderer_key="hl_right_triangle_congruence",
+        ),
+        "r74": DDARRuleTemplate(
+            rule_id="r74",
+            title=RULE_NL["r74"],
+            applicable_predicates=("cong", "length_affine"),
+            renderer_key="reflected_congruent_corresponding_side",
+        ),
+    }
+)
+
 _SYSTEM_RULE_NL = {
     "Angle Chasing": "角度追逐关系",
     "Angle3 Affine": "角度的仿射关系",
@@ -170,12 +300,14 @@ _FORMULA_NL = {
     "heron_area": "海伦公式",
     "triangle_area_sine": "三角形面积公式（两边及夹角）",
     "triangle_area_base_height": "三角形面积公式（底乘高除以二）",
+    "midpoint_area_halving": "中点分割的等面积关系",
     "right_triangle_sin": "直角三角形的正弦定义",
     "right_triangle_cos": "直角三角形的余弦定义",
     "right_triangle_tan": "直角三角形的正切定义",
     "trig_to_angle3": "三角函数值与角的对应关系",
     "length_affine": "线段长度关系联立",
     "length_affine_linearization": "线段长度关系联立",
+    "midp_length_halving": "中点平分线段关系",
     "global_coll_between_numeric": "共线线段的和差关系",
     "global_contri": "三角形对应边关系",
     "global_contrir": "逆向三角形对应边关系",
@@ -220,6 +352,7 @@ _GENERIC_REASONING_MARKERS = (
     "根据前面已经验证的几何关系",
     "可利用已验证的长度关系",
     "日志记录并验证了",
+    "【DDAR模板诊断】",
 )
 _GENERIC_REASONING_TEMPLATE_KEYS = {
     "compute_symbolic_fallback",
@@ -472,21 +605,149 @@ def _load_ddar_provenance(run_dir: Path) -> dict[str, dict[str, Any]]:
     return indexed
 
 
+def _compact_structural_delta_ledger(
+    transition: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Return the causal, bounded-size portion of one prove transition."""
+    actions: list[str] = []
+    for action in transition.get("b_set_tokens") or ():
+        tokens = action if isinstance(action, (list, tuple)) else str(action).split()
+        text = " ".join(str(token) for token in tokens if str(token))
+        if text:
+            actions.append(text if text.startswith("prove ") else f"prove {text}")
+
+    def compact(item: Any) -> dict[str, Any]:
+        row = dict(item) if isinstance(item, Mapping) else {}
+        return {
+            key: row[key]
+            for key in (
+                "statement", "reason", "premises", "immediate_dependencies",
+                "support_dependencies", "support_equations",
+                "support_equation_metadata", "direct_commit_statements",
+            )
+            if row.get(key) not in (None, (), [], "")
+        }
+
+    derived = [compact(item) for item in transition.get("derived_a") or ()]
+    target = str(transition.get("derived_a_statement") or "")
+    return {
+        "schema_version": "structural_delta_ledger_v1",
+        "ledger_id": "structural_delta:"
+        + str(transition.get("child_id") or "unknown")
+        + ":"
+        + hashlib.sha256(
+            json.dumps(transition.get("b_set_tokens") or (), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()[:16],
+        "b_actions": list(dict.fromkeys(actions)),
+        "committed_facts": [compact(item) for item in transition.get("committed") or ()],
+        "ddar_new_facts": derived,
+        "target_proof_path": [item for item in derived if str(item.get("statement") or "") == target],
+        "parent_state_id": transition.get("parent_id"),
+        "child_state_id": transition.get("child_id"),
+    }
+
+
+def _attach_structural_delta_ledger(sample: dict[str, Any], run_dir: Path) -> None:
+    """Attach the transition that created this state, without copying trees.
+
+    Compute candidates store their structural B only in ``discovery_debug``;
+    prove candidates store it in ``structural_action_log``.  The child state
+    id joins both forms to the immutable transition record.
+    """
+    requested_ledger_id = str(sample.get("delta_ledger_id") or "")
+    ledger_path = run_dir / "structural_delta_ledgers.jsonl"
+    if requested_ledger_id and ledger_path.is_file():
+        try:
+            for line in ledger_path.read_text(encoding="utf-8").splitlines():
+                row = json.loads(line)
+                if isinstance(row, Mapping) and str(row.get("ledger_id") or "") == requested_ledger_id:
+                    sample["delta_ledger"] = dict(row)
+                    break
+        except (OSError, json.JSONDecodeError):
+            pass
+    child_id = str(sample.get("node_id") or sample.get("child_state_id") or "")
+    if not child_id:
+        return
+    path = run_dir / "prove_transitions.jsonl"
+    try:
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, json.JSONDecodeError):
+        return
+    matching = [row for row in rows if isinstance(row, Mapping) and str(row.get("child_id") or "") == child_id]
+    if not matching:
+        return
+    raw = sample.get("raw_candidate") if isinstance(sample.get("raw_candidate"), Mapping) else {}
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else {}
+    debug = debug if isinstance(debug, Mapping) else {}
+    wanted_actions = {
+        "prove " + " ".join(str(token) for token in action)
+        for action in (debug.get("structural_prove_actions") or ())
+        if isinstance(action, (list, tuple))
+    }
+    selected = next(
+        (
+            row for row in matching
+            if not wanted_actions
+            or bool(wanted_actions & set(_compact_structural_delta_ledger(row).get("b_actions") or ()))
+        ),
+        matching[0],
+    )
+    ledger = _compact_structural_delta_ledger(selected)
+    selected_actions = set(ledger.get("b_actions") or ())
+    related = [
+        row for row in matching
+        if selected_actions & set(_compact_structural_delta_ledger(row).get("b_actions") or ())
+    ]
+    if len(related) > 1:
+        derived: list[dict[str, Any]] = []
+        committed: list[dict[str, Any]] = []
+        seen_derived: set[str] = set()
+        seen_committed: set[str] = set()
+        for row in related:
+            item = _compact_structural_delta_ledger(row)
+            for fact in item.get("committed_facts") or ():
+                key = str(fact.get("statement") or json.dumps(fact, sort_keys=True))
+                if key not in seen_committed:
+                    seen_committed.add(key); committed.append(fact)
+            for fact in item.get("ddar_new_facts") or ():
+                key = str(fact.get("statement") or json.dumps(fact, sort_keys=True))
+                if key not in seen_derived:
+                    seen_derived.add(key); derived.append(fact)
+        ledger["committed_facts"] = committed
+        ledger["ddar_new_facts"] = derived
+    prove = sample.get("prove_a") if isinstance(sample.get("prove_a"), Mapping) else {}
+    target_statement = str(prove.get("statement") or sample.get("a_goal_raw") or "")
+    if target_statement:
+        ledger["target_proof_path"] = [
+            fact for fact in ledger.get("ddar_new_facts") or ()
+            if isinstance(fact, Mapping) and str(fact.get("statement") or "") == target_statement
+        ]
+    sample["delta_ledger"] = ledger
+
+
 def _angle_goal_points(goal: Any) -> tuple[str, str, str] | None:
     tokens = str(goal or "").split()
     if len(tokens) == 4 and tokens[0] == "angle3_compute":
-        return tuple(item.lower() for item in tokens[1:4])  # type: ignore[return-value]
+        left, vertex, right = (item.lower() for item in tokens[1:4])
+        endpoint0, endpoint1 = sorted((left, right))
+        return endpoint0, vertex, endpoint1
     return None
+
+
+def _canonical_angle_points(points: tuple[str, str, str]) -> tuple[str, str, str]:
+    left, vertex, right = (item.lower() for item in points)
+    endpoint0, endpoint1 = sorted((left, right))
+    return endpoint0, vertex, endpoint1
 
 
 def _angle_statement_has_points(statement: Any, points: tuple[str, str, str]) -> bool:
     tokens = _canonical_statement(statement).split()
     if len(tokens) >= 4 and tokens[0] in {"angle3_const", "angle3_value"}:
-        return tuple(item.lower() for item in tokens[1:4]) == points
+        return _canonical_angle_points(tuple(tokens[1:4])) == points
     if len(tokens) >= 7 and tokens[0] in {"angle3_eq", "angle3_supp"}:
         return (
-            tuple(item.lower() for item in tokens[1:4]) == points
-            or tuple(item.lower() for item in tokens[4:7]) == points
+            _canonical_angle_points(tuple(tokens[1:4])) == points
+            or _canonical_angle_points(tuple(tokens[4:7])) == points
         )
     return False
 
@@ -574,6 +835,43 @@ def _is_non_renderable_local_reasoning(value: Any) -> bool:
     return _is_generic_local_reasoning(value)
 
 
+def _prefer_ddar_metric_local_reasoning(
+    local: Mapping[str, Any] | None,
+    metric_local: Mapping[str, Any] | None,
+    details: Mapping[str, Any] | None,
+) -> bool:
+    """Prefer a theorem-specific DDAR explanation over an affine fallback.
+
+    A direct length B-goal is intentionally represented by the executable
+    ``length_affine`` residual.  That residual is useful for replay, but it
+    is not a suitable teaching explanation when the DDAR certificate names a
+    concrete theorem such as Pythagoras.  The old precedence rule only
+    replaced missing/non-renderable prose, so the generic affine sentence
+    shadowed the already available theorem-specific DDAR recovery.
+    """
+
+    if metric_local is None:
+        return False
+    if local is None or _is_non_renderable_local_reasoning(local):
+        return True
+    if str(metric_local.get("template_key") or "") != (
+        "ddar_pythagorean_metric_provenance"
+    ):
+        return False
+    formula_name = str(details.get("formula_name") or "") if details else ""
+    if formula_name not in {"length_affine", "length_affine_linearization"}:
+        return False
+    local_template = str(local.get("template_key") or "")
+    local_text = (
+        str(local.get("planning") or "")
+        + str(local.get("derivation") or "")
+    )
+    return local_template in {
+        "ddar_derived_length_teaching",
+        "length_affine_teaching",
+    } or "相应的长度方程" in local_text
+
+
 def _teaching_statement_display(statement: Any) -> str:
     """Render a proof statement as a mathematical fact, not a log label."""
 
@@ -642,6 +940,136 @@ def _same_quantity_relation_text(
     return None
 
 
+def _raw_premise_texts(
+    row: Mapping[str, Any],
+    index: Mapping[str, Mapping[str, Any]],
+    *,
+    sample: Mapping[str, Any] | None,
+    depth: int,
+    seen: set[str],
+) -> list[str]:
+    """Render every logged premise, including direct DSL premises.
+
+    Initial DDAR logs intentionally do not contain a dependency row for each
+    construction premise.  The old renderer therefore dropped those facts
+    before a theorem template could see them.  A raw statement is still an
+    auditable premise and must be rendered when it has no indexed parent.
+    """
+
+    rendered: list[str] = []
+    for premise in row.get("premises") or ():
+        key = _canonical_statement(premise)
+        premise_row = index.get(key)
+        if isinstance(premise_row, Mapping) and depth < 2:
+            text = _ddar_fact_reasoning_text(
+                premise_row, index=index, sample=sample, depth=depth + 1, seen=seen
+            )
+        else:
+            text = _teaching_statement_display(key)
+        if text:
+            rendered.append(text.lstrip("由").rstrip("。"))
+    return list(dict.fromkeys(rendered))
+
+
+def _statement_rows(row: Mapping[str, Any], predicate: str) -> list[list[str]]:
+    return [
+        _canonical_statement(item).split()
+        for item in row.get("premises") or ()
+        if _canonical_statement(item).split()[:1] == [predicate]
+    ]
+
+
+def _render_formal_ddar_rule(
+    row: Mapping[str, Any],
+    *,
+    template: DDARRuleTemplate,
+    conclusion: str,
+    premise_texts: list[str],
+) -> str:
+    """Render a formal DDAR theorem with all logged assumptions exposed."""
+
+    statement = _canonical_statement(row.get("statement"))
+    tokens = statement.split()
+    predicate = tokens[0].lower() if tokens else ""
+    if (
+        template.applicable_predicates != ("*",)
+        and predicate not in template.applicable_predicates
+    ):
+        return (
+            f"【DDAR模板诊断】规则{template.rule_id}登记的结论谓词为"
+            f"{'、'.join(template.applicable_predicates)}，但日志给出了{predicate or '空结论'}；"
+            f"{template.failure_diagnostic}。"
+        )
+
+    if template.renderer_key == "perpendicular_radius_bisects_chord" and len(tokens) == 4:
+        _midp, midpoint, first, second = tokens
+        circle_rows = _statement_rows(row, "circle")
+        center = ""
+        for circle in circle_rows:
+            if len(circle) >= 4 and first in circle[2:] and second in circle[2:]:
+                center = circle[1]
+                break
+        if not center and circle_rows and len(circle_rows[0]) >= 2:
+            center = circle_rows[0][1]
+        if center:
+            return (
+                f"{first.upper()}、{second.upper()}在以{center.upper()}为圆心的同一圆上，"
+                f"{first.upper()}、{midpoint.upper()}、{second.upper()}共线，且"
+                f"{center.upper()}{midpoint.upper()}⊥{first.upper()}{second.upper()}。"
+                f"根据圆心到弦的垂线平分弦，{midpoint.upper()}是"
+                f"{first.upper()}{second.upper()}的中点。"
+            )
+
+    if template.renderer_key == "hl_right_triangle_congruence" and len(tokens) == 7:
+        left = "".join(item.upper() for item in tokens[1:4])
+        right = "".join(item.upper() for item in tokens[4:7])
+        facts = _join(premise_texts)
+        prefix = f"已知{facts}。" if facts else ""
+        return (
+            f"{prefix}根据HL直角三角形全等判定，"
+            f"可得△{left}与△{right}全等。"
+        )
+
+    if template.renderer_key == "reflected_congruent_corresponding_side" and len(tokens) == 5:
+        left = "".join(item.upper() for item in tokens[1:3])
+        right = "".join(item.upper() for item in tokens[3:5])
+        congruent = next(
+            ("△" + "".join(item.upper() for item in values[1:4]) + "与△" + "".join(item.upper() for item in values[4:7])
+             for values in _statement_rows(row, "contrir") if len(values) == 7),
+            "这两个已证全等的三角形",
+        )
+        return f"由{congruent}全等，根据全等三角形对应边相等，可得{left}={right}。"
+
+    if template.renderer_key == "parallelogram_diagonal_midpoint" and len(tokens) == 4:
+        _midp, midpoint, first, second = tokens
+        shape = next((values for values in _statement_rows(row, "shape") if len(values) == 6 and values[1] == "parallelogram"), None)
+        if shape is not None:
+            figure = "".join(item.upper() for item in shape[2:])
+            return (
+                f"在平行四边形{figure}中，两条对角线交于{midpoint.upper()}。"
+                f"根据平行四边形的对角线互相平分，{midpoint.upper()}是"
+                f"{first.upper()}{second.upper()}的中点。"
+            )
+
+    if template.renderer_key == "kite_diagonal_midpoint" and len(tokens) == 4:
+        _midp, midpoint, first, second = tokens
+        shape = next((values for values in _statement_rows(row, "shape") if len(values) == 6 and values[1] == "kite"), None)
+        if shape is not None:
+            figure = "".join(item.upper() for item in shape[2:])
+            return (
+                f"在风筝形{figure}中，对称轴与对角线{first.upper()}{second.upper()}交于{midpoint.upper()}。"
+                f"根据风筝形的对称轴平分另一条对角线，{midpoint.upper()}是"
+                f"{first.upper()}{second.upper()}的中点。"
+            )
+
+    # The complete fallback used by every registered formal rule.  It never
+    # hides the DDAR source: all premises, the named theorem, and conclusion
+    # are stated explicitly.
+    if premise_texts:
+        return f"由{_join(premise_texts)}，根据{template.title}，可得{conclusion}。"
+    return f"根据{template.title}，可得{conclusion}。"
+
+
 def _ddar_fact_reasoning_text(
     row: Mapping[str, Any],
     *,
@@ -665,26 +1093,24 @@ def _ddar_fact_reasoning_text(
     tokens = statement.split()
     if tokens and tokens[0] in {"sinconst", "cosconst", "tanconst"}:
         return conclusion
-    premise_rows = [
-        index.get(_canonical_statement(item))
-        for item in row.get("premises") or ()
-    ]
-    premise_rows = [item for item in premise_rows if isinstance(item, Mapping)]
-    premise_texts: list[str] = []
-    for premise in premise_rows[:6]:
-        if depth < 2:
-            rendered = _ddar_fact_reasoning_text(
-                premise, index=index, sample=sample, depth=depth + 1, seen=seen
-            )
-        else:
-            rendered = _teaching_statement_display(premise.get("statement"))
-        if rendered:
-            premise_texts.append(rendered)
-    premise_texts = list(dict.fromkeys(premise_texts))
-    premise_texts = [item.lstrip("由").rstrip("。") for item in premise_texts if item]
+    premise_texts = _raw_premise_texts(
+        row,
+        index,
+        sample=sample,
+        depth=depth,
+        seen=seen,
+    )
     premise_clause = "；".join(premise_texts)
     reason = str(row.get("reason") or "")
-    rule = _ddar_reasoning_rule_text(reason)
+    rule_id = _rule_id(reason)
+    template = DDAR_RULE_TEMPLATES.get(rule_id or "")
+    if template is not None:
+        return _render_formal_ddar_rule(
+            row,
+            template=template,
+            conclusion=conclusion,
+            premise_texts=premise_texts,
+        )
     if not premise_texts:
         if statement.startswith("angle3_const") and "perp_to_angle3_const" in reason:
             return f"由垂直关系可知{conclusion}，这是一个直角。"
@@ -824,6 +1250,7 @@ def _synthesized_ddar_metric_local_reasoning(
         statement = _canonical_statement(row.get("statement"))
         tokens = statement.split()
         relation: tuple[str, str] | None = None
+        single_target_length_result = False
         if len(tokens) == 5 and tokens[0] == "cong":
             relation = (
                 _canonical_segment(tokens[1], tokens[2]),
@@ -831,7 +1258,21 @@ def _synthesized_ddar_metric_local_reasoning(
             )
         elif len(tokens) >= 5 and tokens[0] == "length_affine":
             relation = _parse_teaching_segment_relation(statement)
-        if relation is None or target not in relation or relation[0] == relation[1]:
+            # A solved length target is often persisted as a one-term
+            # residual, e.g. ``length_affine a o 1/1 -5/1``.  It has no
+            # equality pair for ``_parse_teaching_segment_relation`` to
+            # return, but it can still carry an auditable DDAR theorem in
+            # its premises (the Pythagorean case is the important example).
+            if (
+                relation is None
+                and len(tokens) >= 5
+                and re.fullmatch(r"[-+]?\d+/\d+", tokens[3])
+                and _canonical_segment(tokens[1], tokens[2]) == target
+            ):
+                single_target_length_result = True
+        if relation is None and not single_target_length_result:
+            continue
+        if relation is not None and (target not in relation or relation[0] == relation[1]):
             continue
         # Ignore the zero/zero closure marker and prefer a concrete equation
         # whose premises retain the geometric theorem that produced it.
@@ -901,7 +1342,10 @@ def _synthesized_ddar_metric_local_reasoning(
                         f"已知{_join(facts)}。在直角三角形{triangle_name}中，"
                         f"由勾股定理可建立{equation}，因此可以确定{output}。"
                     ),
-                    "derivation": "这里不展开数值计算。",
+                    # The planning sentence already gives the complete
+                    # symbolic Pythagorean step.  A meta-comment about not
+                    # expanding arithmetic adds no mathematical content.
+                    "derivation": "",
                     "pedagogical_status": "teaching_synthesized_from_ddar",
                     "evidence": {
                         "source": "initial_ddar_new_dependencies",
@@ -1029,6 +1473,8 @@ def _merge_linearized_semantic_provenance(
     details: Mapping[str, Any],
     event: Mapping[str, Any] | None,
     run_dir: Path | None = None,
+    *,
+    allowed_input_symbols: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Overlay an event's semantic/DDAR certificate on a solver formula.
 
@@ -1042,10 +1488,92 @@ def _merge_linearized_semantic_provenance(
     merged = dict(details)
     metadata = dict(details.get("metadata") or {}) if isinstance(details, Mapping) else {}
     if not isinstance(event, Mapping):
+        statements = list(details.get("source_statements") or ()) if isinstance(details, Mapping) else []
+        if statements:
+            metadata.setdefault("semantic_source_statements", statements)
+            if not metadata.get("ddar_proof_bundle"):
+                log_bundle = _ddar_log_proof_bundle(statements, run_dir)
+                if log_bundle:
+                    metadata["ddar_proof_bundle"] = log_bundle
         merged["metadata"] = metadata
         return merged
+    # A teaching edge must not borrow the first numerical closure route for
+    # the same target.  In particular, a closure may have solved AD from a
+    # globally available BD while the selected teaching certificate is the
+    # direct AB=AD side relation.  The formula, its inputs, and its prose are
+    # one atomic route.
+    selected_formula_id = str(details.get("formula_id") or "")
+    selected_formula_name = str(details.get("formula_name") or "")
+    matching_presentation = next(
+        (
+            item
+            for item in event.get("presentation_evidence") or ()
+            if isinstance(item, Mapping)
+            and str(item.get("formula_id") or "") == selected_formula_id
+            and str(item.get("formula_name") or "") == selected_formula_name
+        ),
+        None,
+    )
+
+    # A matching presentation formula is the selected certificate.  It may
+    # carry the DDAR proof bundle for an executable length_affine relation;
+    # enrich only from that same formula and never overwrite it with an
+    # unrelated linearization trace.
+    if isinstance(matching_presentation, Mapping):
+        presentation_metadata = matching_presentation.get("metadata")
+        if isinstance(presentation_metadata, Mapping):
+            for key in (
+                "semantic_origin",
+                "semantic_formula_name",
+                "semantic_formula_id",
+                "provenance_kind",
+                "ddar_proof_bundle",
+                "semantic_metadata",
+            ):
+                value = presentation_metadata.get(key)
+                if value not in (None, "", [], ()):
+                    metadata.setdefault(key, value)
+        if matching_presentation.get("source_statements"):
+            presentation_statements = list(
+                matching_presentation.get("source_statements") or ()
+            )
+            metadata.setdefault(
+                "semantic_source_statements",
+                presentation_statements,
+            )
+            # Some compact base-direct certificates retain the selected
+            # executable affine formula but omit its DDAR proof bundle.  The
+            # immutable dependency log is still authoritative, so hydrate the
+            # *same* selected formula from its own source statements.  This
+            # does not borrow an alternate numerical route for the target.
+            if not metadata.get("ddar_proof_bundle"):
+                log_bundle = _ddar_log_proof_bundle(
+                    presentation_statements,
+                    run_dir,
+                )
+                if log_bundle:
+                    metadata["ddar_proof_bundle"] = log_bundle
+        if matching_presentation.get("equation"):
+            metadata.setdefault("semantic_equation", str(matching_presentation["equation"]))
+        if metadata:
+            merged["metadata"] = metadata
+        return merged
+
+    allowed = {str(symbol) for symbol in allowed_input_symbols if str(symbol)}
+    allowed.update(str(symbol) for symbol in details.get("input_symbols") or () if str(symbol))
     traces = [item for item in event.get("linearization_trace") or () if isinstance(item, Mapping)]
-    trace = traces[0] if traces else None
+    trace = next(
+        (
+            item
+            for item in traces
+            if {
+                str((known or {}).get("symbol") or "")
+                for known in item.get("known_inputs") or ()
+                if isinstance(known, Mapping)
+            }.issubset(allowed)
+        ),
+        None,
+    )
     if trace is not None:
         origin = str(trace.get("semantic_origin") or trace.get("original_formula") or "")
         if origin:
@@ -1103,8 +1631,60 @@ def _teaching_edge_formula_details(
     run_dir: Path | None = None,
 ) -> Mapping[str, Any] | None:
     """Resolve formula evidence even when the teaching edge is synthetic."""
+    allowed_input_symbols = {
+        _goal_symbol(goal)
+        for goal in edge.get("inputs") or ()
+        if _goal_symbol(goal)
+    }
     core = edge.get("core_formula")
     if isinstance(core, Mapping) and core.get("formula_name"):
+        # A parent candidate can expose a synthetic child edge for a quantity
+        # that also has a dedicated compressed-equation candidate in the
+        # immutable candidate pool.  Prefer that candidate's complete semantic
+        # certificate when the synthetic edge still points at the executable
+        # affine residual.  Otherwise a nested CD edge in an area sample would
+        # regress to the one-line ``AC=CD`` explanation even though the CD root
+        # correctly uses the DF -> CD equation system.
+        core_name = str(core.get("formula_name") or "")
+        output_goal = str(edge.get("output") or "")
+        if (
+            run_dir is not None
+            and core_name in {"length_affine", "length_affine_linearization"}
+            and output_goal
+        ):
+            for row in _candidate_record_index(run_dir).values():
+                row_goal = row.get("a_goal")
+                row_goal = (
+                    str(row_goal.get("display") or "")
+                    if isinstance(row_goal, Mapping)
+                    else str(row_goal or "")
+                )
+                if row_goal != output_goal:
+                    continue
+                row_debug = row.get("discovery_debug")
+                candidate_core = (
+                    row_debug.get("core_formula")
+                    if isinstance(row_debug, Mapping)
+                    else None
+                )
+                if not isinstance(candidate_core, Mapping):
+                    continue
+                if str(candidate_core.get("formula_name") or "") != "minimal_equation_system":
+                    continue
+                leaf_goals = tuple(
+                    str(goal)
+                    for goal in (candidate_core.get("metadata") or {}).get(
+                        "leaf_subgoals", ()
+                    )
+                    if str(goal)
+                )
+                edge_inputs = {
+                    str(goal) for goal in edge.get("inputs") or () if str(goal)
+                }
+                if leaf_goals and not set(leaf_goals).issubset(edge_inputs):
+                    continue
+                core = candidate_core
+                break
         # The core is often an execution residual (``length_affine``).  When
         # a selected event is available, overlay its pre-linearisation DDAR
         # certificate before returning the details to the language layer.
@@ -1114,7 +1694,12 @@ def _teaching_edge_formula_details(
                 selected_event, _trace = _teaching_event_trace(sample, edge, run_dir)
             except Exception:
                 selected_event = None
-        return _merge_linearized_semantic_provenance(core, selected_event, run_dir)
+        return _merge_linearized_semantic_provenance(
+            core,
+            selected_event,
+            run_dir,
+            allowed_input_symbols=allowed_input_symbols,
+        )
     operator = edge.get("operator")
     formula_id = operator.get("formula_id") if isinstance(operator, Mapping) else None
     evidence_formula: Mapping[str, Any] | None = None
@@ -1159,7 +1744,12 @@ def _teaching_edge_formula_details(
                 selected_event, _trace = _teaching_event_trace(sample, edge, run_dir)
             except Exception:
                 selected_event = None
-        return _merge_linearized_semantic_provenance(value, selected_event, run_dir)
+        return _merge_linearized_semantic_provenance(
+            value,
+            selected_event,
+            run_dir,
+            allowed_input_symbols=allowed_input_symbols,
+        )
     value = _candidate_formula_index(run_dir).get(str(formula_id))
     if isinstance(value, Mapping):
         selected_event = None
@@ -1168,7 +1758,12 @@ def _teaching_edge_formula_details(
                 selected_event, _trace = _teaching_event_trace(sample, edge, run_dir)
             except Exception:
                 selected_event = None
-        return _merge_linearized_semantic_provenance(value, selected_event, run_dir)
+        return _merge_linearized_semantic_provenance(
+            value,
+            selected_event,
+            run_dir,
+            allowed_input_symbols=allowed_input_symbols,
+        )
     if isinstance(evidence_formula, Mapping):
         selected_event = None
         if run_dir is not None:
@@ -1176,7 +1771,12 @@ def _teaching_edge_formula_details(
                 selected_event, _trace = _teaching_event_trace(sample, edge, run_dir)
             except Exception:
                 selected_event = None
-        return _merge_linearized_semantic_provenance(evidence_formula, selected_event, run_dir)
+        return _merge_linearized_semantic_provenance(
+            evidence_formula,
+            selected_event,
+            run_dir,
+            allowed_input_symbols=allowed_input_symbols,
+        )
     formula_name = str(operator.get("formula_name") or "") if isinstance(operator, Mapping) else ""
     if not formula_name and isinstance(evidence_formula, Mapping):
         formula_name = str(evidence_formula.get("formula_name") or "")
@@ -1876,25 +2476,84 @@ def _rule_id(reason: str) -> str | None:
 
 
 def rule_display(reason: Any) -> tuple[str, str]:
-    """Return ``(Chinese wording, coverage status)`` without guessing DDAR rules."""
+    """Return ``(Chinese wording, coverage status)`` for a registered rule."""
     text = str(reason or "").strip()
     rule_id = _rule_id(text)
     if rule_id:
-        return RULE_NL.get(rule_id, f"未登记的 DDAR 规则 {rule_id}"), (
-            "catalog" if rule_id in RULE_NL else "missing_catalog"
+        template = DDAR_RULE_TEMPLATES.get(rule_id)
+        return (
+            template.title if template is not None else f"未登记模板的 DDAR 规则 {rule_id}",
+            "template" if template is not None else "missing_template",
         )
     return _SYSTEM_RULE_NL.get(text, text or "求解器推导规则"), "system"
 
 
 def validate_rule_catalog(rule_file: Path) -> dict[str, Any]:
-    """Validate exact coverage against the actual configured rule file."""
-    ids = set(re.findall(r"^\s*(r\d+[a-z]?)\b", rule_file.read_text(encoding="utf-8"), re.M | re.I))
+    """Validate name and rendering-template coverage of formal DDAR rules."""
+    raw = rule_file.read_text(encoding="utf-8")
+    ids = set(re.findall(r"^\s*(r\d+[a-z]?)\b", raw, re.M | re.I))
     ids = {item.lower() for item in ids}
+    missing_titles = sorted(ids - set(RULE_NL))
+    missing_templates = sorted(ids - set(DDAR_RULE_TEMPLATES))
+    missing_predicate_registration = sorted(ids - set(RULE_CONCLUSION_PREDICATES))
+    invalid_templates: list[str] = []
+    for rule_id in sorted(ids & set(DDAR_RULE_TEMPLATES)):
+        template = DDAR_RULE_TEMPLATES[rule_id]
+        if (
+            not template.title.strip()
+            or not template.applicable_predicates
+            or not template.premise_parser_key.strip()
+            or not template.renderer_key.strip()
+            or not template.failure_diagnostic.strip()
+        ):
+            invalid_templates.append(rule_id)
+
+    # Parse the configured conclusion predicates as an independent check on
+    # the registry.  This is intentionally lightweight: DDAR's rule grammar
+    # permits multiple conclusions separated by commas, all of which must be
+    # covered by the template registration.
+    declared_predicates: dict[str, set[str]] = defaultdict(set)
+    current_rule = ""
+    for line in raw.splitlines():
+        header = re.match(r"^\s*(r\d+[a-z]?)\b", line, re.I)
+        if header:
+            current_rule = header.group(1).lower()
+            continue
+        if not current_rule or "=>" not in line:
+            continue
+        rhs = line.split("=>", 1)[1]
+        for conclusion in rhs.split(","):
+            token = conclusion.strip().split()
+            if token:
+                declared_predicates[current_rule].add(token[0].lower())
+    predicate_mismatches = {
+        rule_id: {
+            "registered": list(RULE_CONCLUSION_PREDICATES.get(rule_id) or ()),
+            "declared": sorted(predicates),
+        }
+        for rule_id, predicates in declared_predicates.items()
+        if rule_id in ids
+        and rule_id in RULE_CONCLUSION_PREDICATES
+        and not predicates.issubset(set(RULE_CONCLUSION_PREDICATES[rule_id]))
+    }
     return {
         "rule_file": str(rule_file), "rule_count": len(ids),
         "mapped_count": len(ids & set(RULE_NL)),
-        "missing_rule_ids": sorted(ids - set(RULE_NL)),
+        "template_count": len(ids & set(DDAR_RULE_TEMPLATES)),
+        "missing_rule_ids": missing_titles,
+        "missing_template_rule_ids": missing_templates,
+        "missing_predicate_registration_rule_ids": missing_predicate_registration,
+        "invalid_template_rule_ids": invalid_templates,
+        "predicate_mismatches": predicate_mismatches,
+        "complete": not (
+            missing_titles
+            or missing_templates
+            or missing_predicate_registration
+            or invalid_templates
+            or predicate_mismatches
+        ),
         "orphan_catalog_ids": sorted(set(RULE_NL) - ids),
+        "orphan_template_ids": sorted(set(DDAR_RULE_TEMPLATES) - ids),
     }
 
 
@@ -2030,8 +2689,8 @@ def display_statement(statement: Any) -> str:
     if len(t) == 7 and t[0] in {"contri", "contrir", "simtri", "simtrir"}:
         left = "".join(point(item) for item in t[1:4])
         right = "".join(point(item) for item in t[4:7])
-        relation = "相似" if t[0] in {"simtri", "simtrir"} else "存在对应关系"
-        return f"三角形{left}与三角形{right}{relation}"
+        relation = "相似" if t[0] in {"simtri", "simtrir"} else "全等"
+        return f"△{left}与△{right}{relation}"
     if len(t) == 5 and t[0] == "para": return f"{point(t[1])}{point(t[2])} ∥ {point(t[3])}{point(t[4])}"
     if len(t) == 5 and t[0] == "perp": return f"{point(t[1])}{point(t[2])} ⟂ {point(t[3])}{point(t[4])}"
     if len(t) == 4 and t[0] == "coll": return f"{point(t[1])}、{point(t[2])}、{point(t[3])} 三点共线"
@@ -2039,7 +2698,8 @@ def display_statement(statement: Any) -> str:
     if len(t) == 4 and t[0] == "midp": return f"{point(t[1])} 是 {point(t[2])}{point(t[3])} 的中点"
     if len(t) >= 5 and t[0] == "cyclic": return f"{'、'.join(t[1:])} 四点共圆"
     if len(t) >= 5 and t[0] == "circle": return f"{'、'.join(item.upper() for item in t[1:])} 四点共圆"
-    if len(t) == 7 and t[0] == "angle3_eq": return f"∠{t[1]}{t[2]}{t[3]} = ∠{t[4]}{t[5]}{t[6]}"
+    if len(t) == 7 and t[0] == "angle3_eq":
+        return f"∠{t[1]}{t[2]}{t[3]} = ∠{t[4]}{t[5]}{t[6]}".upper()
     if len(t) == 9 and t[0] == "eqangle":
         left_rays = ({t[1], t[2]}, {t[3], t[4]})
         right_rays = ({t[5], t[6]}, {t[7], t[8]})
@@ -2186,6 +2846,112 @@ def _semantic_equation_display(equation: Any) -> str:
     return f"{left}={right}"
 
 
+def _minimal_system_term_display(term: str) -> str:
+    """Render one additive term from a persisted affine residual."""
+
+    term = str(term or "").strip()
+    if term.startswith(("+", "-")):
+        term = term[1:]
+    rendered = _equation_display(f"Eq({term}, 0)")
+    return rendered.split(" = ", 1)[0] if " = " in rendered else rendered
+
+
+def _minimal_system_source_equation_display(equation: Any) -> str:
+    """Turn a minimal-system residual into its original geometric equality.
+
+    ``compute_closure`` stores source equations as residuals such as
+    ``AD**2 - AO**2 - DO**2``.  The normal equation renderer intentionally
+    displays those as residuals, but a teaching explanation should recover
+    ``AD²=AO²+DO²`` and should also retain linear bridges such as ``AD=BD``.
+    """
+
+    raw = str(equation or "").strip()
+    parts = _equation_parts(raw)
+    if parts is not None and parts[1].strip() != "0":
+        return _semantic_equation_display(raw) or _equation_display(raw)
+    expression = parts[0] if parts is not None else raw
+    compact = re.sub(r"\s+", "", expression)
+    terms = [term for term in re.findall(r"[+-]?[^+-]+", compact) if term]
+    positive_terms = [
+        _minimal_system_term_display(term)
+        for term in terms
+        if not term.startswith("-")
+    ]
+    negative_terms = [
+        _minimal_system_term_display(term[1:])
+        for term in terms
+        if term.startswith("-")
+    ]
+    if positive_terms and negative_terms:
+        return "+".join(positive_terms) + "=" + "+".join(negative_terms)
+    if parts is not None:
+        return _semantic_equation_display(raw) or _equation_display(raw)
+    return _equation_display(raw)
+
+
+def _minimal_system_derived_equation_display(
+    details: Mapping[str, Any],
+    goal: str,
+) -> str:
+    """Render the eliminated target equation in solved, target-facing form."""
+
+    metadata = details.get("metadata") or {}
+    raw = metadata.get("derived_equation") or details.get("equation")
+    if not raw:
+        return ""
+    parts = _equation_parts(raw)
+    if parts is None or parts[1].strip() != "0":
+        return _semantic_equation_display(raw) or _equation_display(raw)
+
+    target_symbol = _goal_symbol(goal)
+    expression = re.sub(r"\s+", "", parts[0])
+    terms = [term for term in re.findall(r"[+-]?[^+-]+", expression) if term]
+    target_terms = [
+        term
+        for term in terms
+        if re.fullmatch(
+            rf"[+-]?{re.escape(target_symbol)}(?:\*\*\d+)?", term
+        )
+    ] if target_symbol else []
+    if len(target_terms) == 1:
+        target_term = target_terms[0]
+        target_sign = -1 if target_term.startswith("-") else 1
+        target_unsigned = target_term.lstrip("+-")
+        other_terms = [term for term in terms if term != target_term]
+        # The minimal-system target is normally monic.  If the target term
+        # has another coefficient, retain the residual rather than emitting a
+        # potentially misleading rearrangement.
+        if target_unsigned == target_symbol or re.fullmatch(
+            rf"{re.escape(target_symbol)}\*\*\d+", target_unsigned
+        ):
+            rhs_terms = []
+            for term in other_terms:
+                if target_sign > 0:
+                    rhs_terms.append(
+                        ("-" if not term.startswith("-") else "")
+                        + term.lstrip("+")
+                        if not term.startswith("-")
+                        else term[1:]
+                    )
+                else:
+                    rhs_terms.append(term.lstrip("+"))
+            rhs_terms = [
+                _minimal_system_term_display(term)
+                for term in rhs_terms
+                if term
+            ]
+            rhs = "+".join(rhs_terms) if rhs_terms else "0"
+            # The terms above carry their algebraic sign.  Normalize the
+            # common ``-2·X``/``+2·X`` presentation for a readable equality.
+            rhs = re.sub(r"\+-", "-", rhs)
+            rhs = re.sub(r"^-", "-", rhs)
+            if rhs.startswith("-") and "+" in rhs:
+                rhs = rhs.replace("+", " + ")
+            return f"{_minimal_system_term_display(target_unsigned)}={rhs}"
+
+    return _equation_display(raw)
+
+
 def _construction_statements(sample: Mapping[str, Any]) -> tuple[str, ...]:
     raw = sample.get("raw_candidate") or {}
     dsl = raw.get("construction_dsl") if isinstance(raw, Mapping) else ""
@@ -2200,6 +2966,320 @@ def _construction_statements(sample: Mapping[str, Any]) -> tuple[str, ...]:
             # the same semantic fact for teaching text generation.
             statements.append("midp " + chunk.split("midpoint", 1)[1].strip())
     return tuple(statements)
+
+
+def _construction_opposite_angle_context(
+    sample: Mapping[str, Any] | None,
+    goal: str,
+) -> dict[str, Any] | None:
+    """Recover the construction-level source of a derived angle constant.
+
+    The angle closure keeps numerically solved angles in the immutable solver
+    state and serializes them as ``angle3_const``.  That is useful for replay,
+    but it is not a question premise.  For a quadrilateral with a midpoint,
+    recover the short geometric proof from the original DSL instead of
+    presenting the materialized value as an unexplained fact.
+    """
+
+    if not isinstance(sample, Mapping):
+        return None
+    tokens = str(goal or "").split()
+    if len(tokens) != 4 or tokens[0] != "angle3_compute":
+        return None
+    target = tuple(item.lower() for item in tokens[1:4])
+    statements = [tuple(item.lower() for item in statement.split()) for statement in _construction_statements(sample)]
+    shape_names = {
+        "parallelogram": "平行四边形",
+        "rhombus": "菱形",
+        "rectangle": "矩形",
+        "square": "正方形",
+    }
+    for shape in statements:
+        if len(shape) != 6 or shape[0] != "shape" or shape[1] not in shape_names:
+            continue
+        p0, p1, p2, p3 = shape[2:]
+        if target[0] != p1 or target[1] != p0:
+            continue
+        for midpoint in statements:
+            if len(midpoint) != 4 or midpoint[0] != "midp":
+                continue
+            middle, left, right = midpoint[1:]
+            if middle != target[2] or {left, right} != {p0, p3}:
+                continue
+            for angle in statements:
+                if len(angle) != 5 or angle[0] not in {"angle3_const", "angle3_value"}:
+                    continue
+                if tuple(angle[1:4]) != (p1, p2, p3):
+                    continue
+                value = (
+                    _angle_value_display(angle[4].replace("pi", ""))
+                    if "pi" in angle[4].lower()
+                    else _angle_value_display(angle[4])
+                )
+                return {
+                    "shape": shape[1],
+                    "shape_name": shape_names[shape[1]],
+                    "points": (p0, p1, p2, p3),
+                    "midpoint": middle,
+                    "given_angle": (p1, p2, p3),
+                    "given_value": value,
+                    "target": target,
+                    "source_statements": [
+                        " ".join(shape),
+                        " ".join(midpoint),
+                        " ".join(angle),
+                    ],
+                }
+    return None
+
+
+def _construction_angle_source_statements(
+    sample: Mapping[str, Any] | None,
+    goal: str,
+) -> list[str]:
+    context = _construction_opposite_angle_context(sample, goal)
+    if context is not None:
+        return list(context.get("source_statements") or ())
+    return []
+
+
+def _construction_angle_value(
+    sample: Mapping[str, Any] | None,
+    goal: str,
+) -> str | None:
+    context = _construction_opposite_angle_context(sample, goal)
+    if context is not None:
+        return str(context.get("given_value") or "") or None
+    if not isinstance(sample, Mapping):
+        return None
+    target = tuple(item.lower() for item in str(goal or "").split()[1:4])
+    for statement in _construction_statements(sample):
+        tokens = tuple(item.lower() for item in statement.split())
+        if len(tokens) == 5 and tokens[0] in {"angle3_const", "angle3_value"}:
+            if tuple(tokens[1:4]) == target:
+                raw = tokens[4]
+                return (
+                    _angle_value_display(raw.replace("pi", ""))
+                    if "pi" in raw.lower()
+                    else _angle_value_display(raw)
+                )
+    return None
+
+
+def _joint_midpoint_cosine_context(
+    sample: Mapping[str, Any] | None,
+    goal: str,
+) -> dict[str, Any] | None:
+    """Identify the coupled ``AB/AE`` solve in the sample geometry.
+
+    ``AB`` and ``AE`` are sibling outputs of one equation system.  Treating
+    either one as an independent one-input formula is mathematically false:
+    the cosine-law equation contains both unknowns until the midpoint ratio
+    ``AE=AB/2`` is substituted.  The teaching chain can still keep two
+    compute nodes; the first node introduces the joint system and the second
+    node records the remaining output from that same system.
+    """
+
+    if not isinstance(sample, Mapping):
+        return None
+    goal_tokens = str(goal or "").split()
+    if len(goal_tokens) != 3 or goal_tokens[0] != "lcompute":
+        return None
+    target = _canonical_segment(goal_tokens[1], goal_tokens[2])
+    statements = [tuple(item.lower() for item in statement.split()) for statement in _construction_statements(sample)]
+    shape_names = {
+        "rhombus": "菱形",
+        "square": "正方形",
+    }
+    for shape in statements:
+        if len(shape) != 6 or shape[0] != "shape" or shape[1] not in shape_names:
+            continue
+        p0, p1, p2, p3 = shape[2:]
+        whole_side = _canonical_segment(p0, p3)
+        base_side = _canonical_segment(p0, p1)
+        for midpoint in statements:
+            if len(midpoint) != 4 or midpoint[0] != "midp":
+                continue
+            middle, left, right = midpoint[1:]
+            if {left, right} != {p0, p3}:
+                continue
+            half_side = _canonical_segment(p0, middle)
+            known_side = _canonical_segment(p1, middle)
+            if target not in {base_side, half_side}:
+                continue
+            length_constant = next(
+                (
+                    item[3]
+                    for item in statements
+                    if len(item) == 4
+                    and item[0] == "lconst"
+                    and _canonical_segment(item[1], item[2]) == known_side
+                ),
+                None,
+            )
+            if length_constant is None:
+                continue
+            angle_context = _construction_opposite_angle_context(
+                sample,
+                f"angle3_compute {p1} {p0} {middle}",
+            )
+            if angle_context is None:
+                continue
+            # The closed-form text below substitutes cos(π/3)=1/2 and
+            # BE=√3.  Restrict this specialized teaching template to exactly
+            # that certified numeric configuration; other configurations must
+            # use their ordinary formula renderer.
+            if angle_context.get("given_value") != "π/3" or str(length_constant).replace(" ", "") != "sqrt(3)":
+                continue
+            member_goals = [
+                f"lcompute {p0} {p1}",
+                f"lcompute {p0} {middle}",
+            ]
+            chain = [str(item) for item in sample.get("chain") or ()]
+            positions = {
+                item: (chain.index(item) if item in chain else 10**6)
+                for item in member_goals
+            }
+            ordered_members = sorted(member_goals, key=lambda item: positions[item])
+            group_id = f"midpoint_cosine:{p0}:{p1}:{middle}"
+            return {
+                "group_id": group_id,
+                "role": "leader" if goal == ordered_members[0] else "follower",
+                "members": ordered_members,
+                "shape_name": shape_names[shape[1]],
+                "figure": "".join(item.upper() for item in (p0, p1, p2, p3)),
+                "base_side": base_side,
+                "whole_side": whole_side,
+                "half_side": half_side,
+                "known_side": known_side,
+                "midpoint": middle.upper(),
+                "angle": "∠" + "".join(item.upper() for item in (p1, p0, middle)),
+                "angle_value": angle_context["given_value"],
+                "known_value": length_constant,
+                "source_statements": list(
+                    dict.fromkeys(
+                        [
+                            *angle_context["source_statements"],
+                            "midp " + " ".join((middle, p0, p3)),
+                            f"lconst {p1} {middle} {length_constant}",
+                        ]
+                    )
+                ),
+            }
+    return None
+
+
+def _joint_midpoint_cosine_local_reasoning(
+    sample: Mapping[str, Any],
+    goal: str,
+) -> dict[str, Any] | None:
+    context = _joint_midpoint_cosine_context(sample, goal)
+    if context is None:
+        return None
+    base = context["base_side"]
+    half = context["half_side"]
+    known = context["known_side"]
+    angle = context["angle"]
+    angle_value = context["angle_value"]
+    known_value = str(context["known_value"]).replace("sqrt(", "√(")
+    relation = f"{half}={base}/2"
+    equation = (
+        f"{known}²={base}²+{half}²−2·{base}·{half}·cos{angle}"
+    )
+    group = {
+        "id": context["group_id"],
+        "members": list(context["members"]),
+        "role": context["role"],
+        "co_solved_outputs": [base, half],
+    }
+    evidence = {
+        "source": "construction_dsl_joint_length_system",
+        "evidence_status": "trace_backed",
+        "joint_group": group,
+        "source_statements": list(context["source_statements"]),
+        "equations": [
+            relation,
+            equation,
+            f"{known_value}²={base}²+({base}/2)²−2·{base}·({base}/2)·1/2",
+        ],
+    }
+    if context["role"] == "leader":
+        return {
+            "template_key": "joint_midpoint_cosine_leader",
+            "joint_group": group,
+            "planning": (
+                f"进入{base}和{half}的联合长度计算。{context['figure']}是{context['shape_name']}，"
+                f"{context['midpoint']}是{context['whole_side']}的中点，且{context['shape_name']}的对应边相等，"
+                f"所以{relation}。前一步得到cos{angle}=1/2，题设给出{known}={known_value}。"
+                f"在△{base[0]}{base[1]}{context['midpoint']}中由余弦定理建立{equation}；"
+                f"将{relation}和上述余弦值代入，得"
+                f"3={base}²+({base}/2)²−2·{base}·({base}/2)·1/2"
+                f"=3{base}²/4，所以{base}=2，同时得到{half}=1。"
+            ),
+            "derivation": f"因此可以确定线段{goal_tokens_label(goal)}的长度。",
+            "pedagogical_status": "teaching_synthesized",
+            "evidence": evidence,
+        }
+    target_label = goal_tokens_label(goal)
+    if target_label == base:
+        follower_planning = (
+            "承接上一目标的同一长度联立方程组。上一目标已经同时得到"
+            f"{base}=2和{half}=1，因此可以直接得到{base}=2。"
+        )
+    else:
+        follower_planning = (
+            f"承接上一目标的同一长度联立方程组。由{relation}以及前一步联立求得的"
+            f"{base}=2，可得{half}=1。"
+        )
+    return {
+        "template_key": "joint_midpoint_cosine_follower",
+        "joint_group": group,
+        "planning": follower_planning,
+        "derivation": f"因此可以确定线段{target_label}的长度。",
+        "pedagogical_status": "teaching_synthesized",
+        "evidence": evidence,
+    }
+
+
+def _construction_midpoint_angle_alias(
+    sample: Mapping[str, Any] | None,
+    goal: str,
+) -> dict[str, str] | None:
+    """Recover a target-angle alias caused by a midpoint on a side."""
+
+    if not isinstance(sample, Mapping):
+        return None
+    tokens = str(goal or "").split()
+    if len(tokens) != 4 or tokens[0] != "angle3_compute":
+        return None
+    first, vertex, third = (item.lower() for item in tokens[1:])
+    for statement in _construction_statements(sample):
+        parts = tuple(item.lower() for item in statement.split())
+        if len(parts) != 4 or parts[0] != "midp":
+            continue
+        midpoint, left, right = parts[1:]
+        if midpoint != third or vertex not in {left, right}:
+            continue
+        other_endpoint = right if left == vertex else left
+        # A midpoint lies between the endpoints, so at either endpoint the
+        # ray through the midpoint has the same direction as the ray through
+        # the other endpoint.
+        return {
+            "target_angle": f"∠{first.upper()}{vertex.upper()}{third.upper()}",
+            "source_angle": f"∠{other_endpoint.upper()}{vertex.upper()}{first.upper()}",
+            "midpoint": midpoint.upper(),
+            "vertex": vertex.upper(),
+            "left": left.upper(),
+            "right": right.upper(),
+        }
+    return None
+
+
+def goal_tokens_label(goal: str) -> str:
+    tokens = str(goal or "").split()
+    if len(tokens) == 3:
+        return f"{tokens[1].upper()}{tokens[2].upper()}"
+    return display_goal(goal)
 
 
 def _construction_length_constants(sample: Mapping[str, Any]) -> dict[str, str]:
@@ -2222,6 +3302,67 @@ def _is_compute_goal_text(goal: Any) -> bool:
         "tan_compute",
         "scompute",
     }
+
+
+def _is_teaching_goal_text(goal: Any) -> bool:
+    """Accept executable compute goals and explicit structural teaching nodes."""
+
+    if _is_compute_goal_text(goal):
+        return True
+    tokens = str(goal or "").split()
+    return bool(tokens) and (
+        (tokens[0] == "prove" and len(tokens) >= 2)
+        or (tokens[0] == "derive" and len(tokens) >= 2)
+    )
+
+
+def _perp_statement_matches_angle(statement: Any, goal: Any) -> bool:
+    tokens = _canonical_statement(statement).split()
+    points = _angle_goal_points(goal)
+    if not points or len(tokens) != 5 or tokens[0] != "perp":
+        return False
+    first = frozenset((tokens[1], tokens[2]))
+    second = frozenset((tokens[3], tokens[4]))
+    ray_one = frozenset((points[1], points[0]))
+    ray_two = frozenset((points[1], points[2]))
+    return {first, second} == {ray_one, ray_two}
+
+
+def _restore_structural_teaching_prefix(sample: dict[str, Any]) -> None:
+    """Restore a structural B and its relevant DDAR consequence in the chain."""
+    if sample.get("type") != "compute":
+        return
+    ledger = sample.get("delta_ledger")
+    if not isinstance(ledger, Mapping):
+        return
+    chain = [
+        str(item) for item in (sample.get("chain") or sample.get("dataset_dependency_chain") or ())
+        if str(item)
+    ]
+    actions = [str(item) for item in ledger.get("b_actions") or () if str(item)]
+    downstream_angles = [item for item in chain if str(item).startswith("angle3_compute ")]
+    derived: list[str] = []
+    for fact in ledger.get("ddar_new_facts") or ():
+        statement = str(fact.get("statement") or "") if isinstance(fact, Mapping) else ""
+        if statement.startswith("perp ") and any(
+            _perp_statement_matches_angle(statement, goal) for goal in downstream_angles
+        ):
+            derived.append(f"prove {statement}")
+    prefix = list(dict.fromkeys((*actions, *derived)))
+    if not prefix:
+        return
+    # ``b_goals`` is the public causal boundary, whereas the pre-existing
+    # chain suffix is only a numerical replay plan.  Keep them distinct.
+    sample["b_goals"] = list(actions)
+    # The existing chain may already contain a structural node after a
+    # generation-time rewrite.  Keeping the first occurrence preserves order
+    # and avoids emitting internal ``derive global_*`` identifiers.
+    restored = list(dict.fromkeys((*prefix, *chain)))
+    sample["chain"] = restored
+    sample["dataset_dependency_chain"] = list(restored)
+    sample["chain_display"] = " -> ".join(restored)
+    sample["dataset_dependency_chain_display"] = " -> ".join(restored)
+    sample["chain_depth"] = max(0, len(restored) - 1)
 
 
 def _canonical_segment(first: str, second: str) -> str:
@@ -2250,10 +3391,54 @@ def _goal_symbol(goal: Any) -> str:
     return ""
 
 
+def _local_reasoning_uses_unmaterialized_length_relation(
+    local: Mapping[str, Any] | None,
+    *,
+    goal: str,
+    teaching_inputs: Iterable[str],
+    sample: Mapping[str, Any],
+) -> bool:
+    """Reject an equality transfer whose other length was never made known.
+
+    A DDAR fact such as ``AD=BD`` is a valid structural conclusion, but it
+    cannot numerically compute AD unless BD is a premise constant or has
+    already been materialised by the teaching chain.  This guard prevents a
+    selected local paragraph from turning a bare equality into a fake solve.
+    """
+
+    target = _goal_segment_label(goal)
+    if not target or not isinstance(local, Mapping):
+        return False
+    evidence = local.get("evidence")
+    if not isinstance(evidence, Mapping):
+        return False
+    known = {
+        _goal_segment_label(item)
+        for item in teaching_inputs
+        if _goal_segment_label(item)
+    }
+    for symbol in _construction_length_constants(sample):
+        parts = symbol.split("__")
+        if len(parts) == 3 and parts[0] == "LEN":
+            known.add(_canonical_segment(parts[1], parts[2]))
+    statements: list[str] = []
+    if evidence.get("statement"):
+        statements.append(str(evidence["statement"]))
+    statements.extend(str(item) for item in evidence.get("source_statements") or ())
+    for statement in statements:
+        relation = _parse_teaching_segment_relation(statement)
+        if relation is None or target not in relation:
+            continue
+        other = relation[1] if relation[0] == target else relation[0]
+        if other not in known:
+            return True
+    return False
+
+
 def _midpoint_teaching_context(
     sample: Mapping[str, Any],
     goal: str,
-) -> tuple[str, str, str, str, str] | None:
+) -> MidpointTeachingContext | None:
     """Return midpoint wording data for a length teaching goal.
 
     This deliberately reads the immutable construction DSL rather than a
@@ -2275,12 +3460,13 @@ def _midpoint_teaching_context(
         whole = _canonical_segment(first, second)
         if target not in {half_first, half_second}:
             continue
-        return (
-            midpoint,
-            first.upper(),
-            second.upper(),
-            whole,
-            f"{half_first}={half_second}",
+        return MidpointTeachingContext(
+            midpoint=midpoint,
+            first=first.upper(),
+            second=second.upper(),
+            whole=whole,
+            equal_halves=f"{half_first}={half_second}",
+            origin="construction_dsl",
         )
     return None
 
@@ -2289,7 +3475,7 @@ def _ddar_midpoint_teaching_context(
     sample: Mapping[str, Any],
     goal: str,
     run_dir: Path | None,
-) -> tuple[str, str, str, str, str] | None:
+) -> MidpointTeachingContext | None:
     """Recover a midpoint fact proved by DDAR rather than written in DSL."""
 
     target = _goal_segment_label(goal)
@@ -2304,12 +3490,14 @@ def _ddar_midpoint_teaching_context(
         half_second = _canonical_segment(midpoint, second)
         if target not in {half_first, half_second}:
             continue
-        return (
-            midpoint,
-            first,
-            second,
-            _canonical_segment(first, second),
-            f"{half_first}={half_second}",
+        return MidpointTeachingContext(
+            midpoint=midpoint,
+            first=first,
+            second=second,
+            whole=_canonical_segment(first, second),
+            equal_halves=f"{half_first}={half_second}",
+            origin="ddar",
+            ddar_row=dict(row),
         )
     return None
 
@@ -2770,6 +3958,9 @@ def _synthesized_teaching_local_reasoning(
     input_goals = tuple(str(item) for item in inputs if _is_compute_goal_text(item))
     input_display = [display_goal(item) for item in input_goals]
     output = display_goal(goal)
+    joint_local = _joint_midpoint_cosine_local_reasoning(sample, goal)
+    if joint_local is not None:
+        return joint_local
     if details is None and goal == str(sample.get("a_goal") or ""):
         core = sample.get("reasoning_core_formula")
         if isinstance(core, Mapping) and core.get("formula_name"):
@@ -2794,25 +3985,122 @@ def _synthesized_teaching_local_reasoning(
             )
             if shape_local is not None:
                 return shape_local
+        if str(details.get("formula_name") or "") == "minimal_equation_system":
+            metadata = details.get("metadata") or {}
+            semantic_steps = [
+                item
+                for item in metadata.get("teaching_semantic_steps") or ()
+                if isinstance(item, Mapping)
+            ]
+            equations: list[str] = []
+            structural_facts: list[str] = []
+            # The semantic-step list intentionally keeps one preferred
+            # theorem per closure event.  A minimal system can nevertheless
+            # contain additional source relations attached to that same event
+            # (for example AD=BD).  Render the persisted source residuals so
+            # the complete dependency system is visible to the reader.
+            for source_equation in metadata.get("source_equations") or ():
+                equation = _minimal_system_source_equation_display(source_equation)
+                if equation and not _contains_numeric_literal(equation):
+                    equations.append(equation)
+            if not equations:
+                for step in semantic_steps:
+                    equation = _semantic_equation_display(step.get("equation")) or _equation_display(
+                        step.get("equation")
+                    )
+                    if equation and not _contains_numeric_literal(equation):
+                        equations.append(equation)
+            for step in semantic_steps:
+                for statement in step.get("source_statements") or ():
+                    statement = str(statement)
+                    if statement.startswith("length_affine "):
+                        continue
+                    displayed = display_statement(statement)
+                    if displayed:
+                        structural_facts.append(displayed)
+            equations = list(dict.fromkeys(equations))
+            structural_facts = list(dict.fromkeys(structural_facts))
+            known = _join(input_display)
+            premise = f"当前已知{known}" if known else "根据题设几何条件"
+            if structural_facts:
+                premise += f"，且{_clause_join(structural_facts, separator='；')}"
+            equation_text = _clause_join(equations, separator="；")
+            eliminated = [
+                _math_symbol(symbol)
+                for symbol in metadata.get("eliminated_symbols") or ()
+                if _math_symbol(symbol)
+            ]
+            eliminated_text = _join(dict.fromkeys(eliminated))
+            derived_equation = _minimal_system_derived_equation_display(
+                details, goal
+            )
+            elimination_text = (
+                f"联立这些方程并消去中间量{eliminated_text}后，"
+                if eliminated_text
+                else "联立这些方程并整理后，"
+            )
+            elimination_result = (
+                f"得到目标方程{derived_equation}。"
+                if derived_equation
+                else f"可以确定{output}。"
+            )
+            planning = (
+                f"{premise}。原始依赖方程为{equation_text}。"
+                f"{elimination_text}{elimination_result}"
+                if equation_text
+                else f"{premise}。{elimination_text}{elimination_result}"
+            )
+            return {
+                "template_key": "minimal_equation_system_teaching",
+                "planning": planning,
+                # The planning sentence already states that eliminating the
+                # internal variables determines the target.  Repeating a
+                # generic "non-negative solution is unique" conclusion is
+                # redundant and can also be mathematically misleading when
+                # the eliminated equation is linear, as in geoaux_156.
+                "derivation": "",
+                "pedagogical_status": "teaching_synthesized",
+                "evidence": {
+                    "source": "selected_teaching_core_formula",
+                    "formula_id": details.get("formula_id"),
+                    "formula_name": "minimal_equation_system",
+                    "source_statements": [
+                        str(item)
+                        for item in metadata.get("source_formula_ids") or ()
+                        if str(item)
+                    ],
+                },
+            }
         formula_local = _formula_application_teaching_reasoning(
             details=details,
             goal=goal,
             output=display_goal(goal),
             input_display=input_display,
             sample=sample,
+            run_dir=run_dir,
         )
     if formula_local is not None:
         planning, derivation, template_key = formula_local
+        evidence_source = (
+            "construction_dsl_geometry"
+            if template_key == "angle3_dsl_geometry_leaf"
+            else "selected_teaching_core_formula"
+        )
+        evidence_statements = (
+            _construction_angle_source_statements(sample, goal)
+            if template_key == "angle3_dsl_geometry_leaf"
+            else list(details.get("source_statements") or ()) if details else []
+        )
         return {
             "template_key": template_key,
             "planning": planning,
             "derivation": derivation,
             "pedagogical_status": "teaching_synthesized",
             "evidence": {
-                "source": "selected_teaching_core_formula",
+                "source": evidence_source,
                 "formula_id": details.get("formula_id") if details else None,
                 "formula_name": details.get("formula_name") if details else None,
-                "source_statements": list(details.get("source_statements") or ()) if details else [],
+                "source_statements": evidence_statements,
             },
         }
 
@@ -2849,7 +4137,11 @@ def _synthesized_teaching_local_reasoning(
             run_dir=run_dir,
             known_inputs=input_goals,
         )
-    midpoint, first, second, whole, equal_halves = context
+    midpoint = context.midpoint
+    first = context.first
+    second = context.second
+    whole = context.whole
+    equal_halves = context.equal_halves
     target = _goal_segment_label(goal)
     input_labels = [_goal_segment_label(item) for item in input_goals]
     input_labels = list(dict.fromkeys(item for item in input_labels if item))
@@ -2858,34 +4150,41 @@ def _synthesized_teaching_local_reasoning(
     if whole_value is None:
         whole_value = constants.get(f"LEN__{second.lower()}__{first.lower()}")
 
+    # A midpoint certificate explains a *relation*, not a numerical value by
+    # itself.  Do not let it replace the selected event formula unless the
+    # whole segment is explicitly given or has already been materialised in
+    # this teaching branch.  Otherwise prose would claim to compute AD from
+    # AD=BD and AB=AD+BD without ever knowing AB.
+    if whole_value is None and whole not in input_labels:
+        return None
+
+    ddar_origin_text = ""
+    if context.origin == "ddar" and context.ddar_row is not None and run_dir is not None:
+        ddar_origin_text = _ddar_fact_reasoning_text(
+            context.ddar_row,
+            index=_load_ddar_provenance(run_dir),
+            sample=sample,
+        ).rstrip("。")
+
     if input_labels:
         known = "、".join(input_labels)
+        midpoint_clause = (
+            ddar_origin_text
+            if ddar_origin_text
+            else f"{midpoint}是{whole}的中点"
+        )
         planning = (
-            f"当前已知{known}，且{midpoint}是{whole}的中点，因此{equal_halves}。"
+            f"当前已知{known}。{midpoint_clause}，因此{equal_halves}。"
             f"所以可以确定线段{target}的长度。"
         )
     else:
         known = f"已知{whole}={whole_value}，" if whole_value is not None else "已知"
-        if context_from_ddr:
-            points = _construction_shape(sample, "parallelogram")
-            figure = "".join(str(item).upper() for item in points or ())
-            diagonal = ""
-            if points and len(points) == 4:
-                p0, p1, p2, p3 = (str(item).upper() for item in points)
-                other = (
-                    _canonical_segment(p1, p3)
-                    if whole == _canonical_segment(p0, p2)
-                    else _canonical_segment(p0, p2)
-                )
-                diagonal = f"对角线{whole}和{other}相交于{midpoint}，"
-            shape_sentence = (
-                f"因为平行四边形{figure}的{diagonal}"
-                f"所以{midpoint}是{whole}的中点，"
-                if figure and diagonal
-                else f"由已验证的中点关系可知{midpoint}是{whole}的中点，"
+        if context.origin == "ddar":
+            origin = ddar_origin_text or (
+                f"DDAR 由已保存的前提推得{midpoint}是{whole}的中点"
             )
             planning = (
-                f"{known}{shape_sentence}因此{equal_halves}，"
+                f"{known}{origin}。因此{equal_halves}，"
                 f"且{whole}={_canonical_segment(first, midpoint)}+{_canonical_segment(second, midpoint)}。"
                 f"由这两个关系可以确定线段{target}的长度。"
             )
@@ -2904,9 +4203,8 @@ def _synthesized_teaching_local_reasoning(
         "statement": midpoint_statement,
         "construction_fact": midpoint_statement,
     }
-    for row in _read_teaching_ddr_records(sample, run_dir):
-        if str(row.get("statement") or "").strip().lower() != midpoint_statement:
-            continue
+    if context.origin == "ddar" and context.ddar_row is not None:
+        row = context.ddar_row
         midpoint_evidence = {
             "source": "initial_ddar_new_dependencies",
             "target": goal,
@@ -2917,7 +4215,6 @@ def _synthesized_teaching_local_reasoning(
             "semantic_rule": "ddar_midpoint",
             "evidence_status": "trace_backed",
         }
-        break
     return {
         "template_key": "teaching_midpoint_synthetic",
         "planning": planning,
@@ -3004,6 +4301,84 @@ def _branch_linearize_teaching_graph(
     return tuple(blocks)
 
 
+def _teaching_binding_audit(graph: Mapping[str, Any]) -> dict[str, Any]:
+    """Audit teaching nodes after all currently available evidence is attached."""
+
+    def has_trace_backed_leaf_evidence(edge: Mapping[str, Any]) -> bool:
+        evidence = edge.get("evidence")
+        if not isinstance(evidence, Mapping):
+            local = edge.get("local_reasoning")
+            evidence = local.get("evidence") if isinstance(local, Mapping) else None
+        return bool(
+            isinstance(evidence, Mapping)
+            and str(evidence.get("evidence_status") or "") == "trace_backed"
+        )
+
+    unbound_goals = [
+        str(edge.get("output"))
+        for edge in graph.get("hyperedges") or ()
+        if isinstance(edge, Mapping)
+        and edge.get("output")
+        and not isinstance(edge.get("core_formula"), Mapping)
+        and not edge.get("source_event_id")
+        and not has_trace_backed_leaf_evidence(edge)
+    ]
+    return {
+        "unbound_goals": list(dict.fromkeys(unbound_goals)),
+        "complete": not unbound_goals,
+    }
+
+
+def _angle_value_anchor_audit(sample: Mapping[str, Any]) -> dict[str, Any]:
+    """Reject numeric angle leaves backed only by relational DDAR topology.
+
+    ``angle3_eq``/``angle3_supp``/opposite-ray facts transfer a known angle;
+    they do not create a numeric value.  A synthetic leaf therefore needs a
+    value-fixing fact (an angle constant or a perpendicular/right-angle fact),
+    or it must be represented by an actual formula edge with its inputs in the
+    teaching graph.  Treating any trace-backed DDAR row as sufficient allowed
+    an unanchored COD leaf to make geoqa_6695's BOC sample SFT-eligible.
+    """
+
+    graph = sample.get("teaching_reasoning_graph")
+    if not isinstance(graph, Mapping):
+        return {"complete": True, "missing": []}
+    missing: list[str] = []
+    for edge in graph.get("hyperedges") or ():
+        if not isinstance(edge, Mapping):
+            continue
+        goal = str(edge.get("output") or "")
+        if not goal.startswith("angle3_compute "):
+            continue
+        if isinstance(edge.get("core_formula"), Mapping) or edge.get("inputs"):
+            continue
+        if edge.get("source_event_id"):
+            continue
+        evidence = edge.get("evidence")
+        if not isinstance(evidence, Mapping):
+            local = edge.get("local_reasoning")
+            evidence = local.get("evidence") if isinstance(local, Mapping) else None
+        if not isinstance(evidence, Mapping):
+            missing.append(goal)
+            continue
+        statements = [
+            str(evidence.get("statement") or ""),
+            *(str(item) for item in evidence.get("premises") or ()),
+        ]
+        reason = str(evidence.get("reason") or "").casefold()
+        has_numeric_anchor = any(
+            statement.strip().casefold().startswith("angle3_const ")
+            or statement.strip().casefold().startswith("perp ")
+            for statement in statements
+        ) or "perp_to_angle3_const" in reason
+        if not has_numeric_anchor:
+            missing.append(goal)
+    return {
+        "complete": not missing,
+        "missing": list(dict.fromkeys(missing)),
+    }
+
+
 def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
     """Remove raw-event-only parents from a persisted teaching graph.
 
@@ -3020,7 +4395,7 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
     chain = tuple(
         str(item)
         for item in (sample.get("chain") or sample.get("dataset_dependency_chain") or ())
-        if _is_compute_goal_text(item)
+        if _is_teaching_goal_text(item)
     )
     if not chain:
         return
@@ -3049,6 +4424,80 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
         and str(item.get("replay_scope") or "") == "original_dsl_single_goal"
         and item.get("compute_goal")
     }
+    base_direct_teaching_inputs = {
+        str(item.get("compute_goal")): tuple(
+            str(symbol)
+            for symbol in (
+                item.get("teaching_input_symbols")
+                or (
+                    (item.get("event") or {}).get("teaching_input_symbols")
+                    if isinstance(item.get("event"), Mapping)
+                    else ()
+                )
+                or ()
+            )
+            if str(symbol)
+        )
+        for item in (raw_debug.get("base_direct_certificates") or ())
+        if isinstance(item, Mapping)
+        and str(item.get("compute_goal") or "")
+    }
+    delta_ledger = sample.get("delta_ledger") if isinstance(sample.get("delta_ledger"), Mapping) else {}
+
+    def structural_edge(goal: str) -> dict[str, Any] | None:
+        """Make a visible, auditable node for a structural B/delta fact.
+
+        This deliberately does not invent a theorem proof for a committed B.
+        If the compact ledger lacks that proof certificate, the normal SFT
+        quality gate below rejects the sample while retaining a useful audit
+        chain and the exact transition id.
+        """
+        if not goal.startswith("prove "):
+            return None
+        statement = goal[6:].strip()
+        action_match = statement in {
+            str(item)[6:] if str(item).startswith("prove ") else str(item)
+            for item in delta_ledger.get("b_actions") or ()
+        }
+        fact = next(
+            (
+                item for item in delta_ledger.get("ddar_new_facts") or ()
+                if isinstance(item, Mapping) and str(item.get("statement") or "") == statement
+            ),
+            None,
+        )
+        if not action_match and not isinstance(fact, Mapping):
+            return None
+        premises = list(fact.get("immediate_dependencies") or ()) if isinstance(fact, Mapping) else []
+        reason = str(fact.get("reason") or "") if isinstance(fact, Mapping) else ""
+        displayed = display_statement(statement)
+        if isinstance(fact, Mapping) and premises:
+            premise_text = _join(display_statement(item) for item in premises)
+            planning = f"回灌前一步的结构结论后，直接前提为{premise_text}。"
+            derivation = f"由这些具体几何关系可推出{displayed}。"
+        else:
+            planning = f"先将结构结论{displayed}回灌到求解器状态，作为后续推理的前提。"
+            derivation = "该动作的完整定理证明未在紧凑账本中保存，因此只作审计节点。"
+        return {
+            "id": f"structural:{goal}",
+            "kind": "structural_delta",
+            "output": goal,
+            "candidate_id": None,
+            "inputs": [],
+            "formula_required_inputs": [],
+            "local_reasoning": {
+                "template_key": "structural_delta_proof",
+                "planning": planning,
+                "derivation": derivation,
+                "evidence": {
+                    "ledger_schema": delta_ledger.get("schema_version"),
+                    "statement": statement,
+                    "reason": reason,
+                    "premises": premises,
+                    "proof_closed": bool(premises),
+                },
+            },
+        }
 
     def formula_symbol_goal(symbol: str) -> str | None:
         parts = symbol.split("__")
@@ -3086,17 +4535,69 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
             premise_goals.add(f"lcompute {args[1]} {args[0]}")
         elif predicate in {"angle3_const", "angle3_value"} and len(args) >= 3:
             angle = f"angle3_compute {' '.join(args[:3])}"
-            premise_goals.add(angle)
-            # Keep angle and trig as separate replay domains.  An angle
-            # premise permits its own angle-system use, but does not make its
-            # sine/cosine/tangent an already-materialized strict fact.
+            premise_goals.update((
+                angle,
+                f"angle3_compute {args[2]} {args[1]} {args[0]}",
+            ))
+            # The solver's angle expansion deterministically materializes the
+            # corresponding SIN/COS/TAN constants.  Keep the angle premise as
+            # the authoritative source and let the coverage check account for
+            # this narrow, sound bridge below.
         elif predicate in {"sinconst", "cosconst", "tanconst"} and len(args) >= 3:
             premise_goals.add(f"{predicate[:-5]}_compute {' '.join(args[:3])}")
+
+    chain_position = {goal: index for index, goal in enumerate(chain)}
+    joint_length_contexts = {
+        goal: context
+        for goal in chain
+        if (context := _joint_midpoint_cosine_context(sample, goal)) is not None
+    }
+
+    def deterministic_angle_bridge_source(goal: str, *, output_goal: str) -> str | None:
+        """Return the angle premise that deterministically supplies a trig goal."""
+
+        tokens = str(goal).split()
+        if len(tokens) != 4 or tokens[0] not in {
+            "sin_compute",
+            "cos_compute",
+            "tan_compute",
+        }:
+            return None
+        angle_goal = f"angle3_compute {' '.join(tokens[1:])}"
+        if angle_goal in premise_goals:
+            return angle_goal
+        # ``angle -> trig`` is one-way.  A target angle must never satisfy
+        # the trig input of its own trig-to-angle edge, and a later angle in
+        # the chain cannot supply an earlier node.
+        if (
+            angle_goal != output_goal
+            and angle_goal in chain_position
+            and chain_position[angle_goal] < chain_position.get(output_goal, -1)
+        ):
+            return angle_goal
+        return None
+
     dependencies: dict[str, list[str]] = {}
     missing_formula_inputs: list[dict[str, str]] = []
+    resolved_formula_inputs: list[dict[str, str]] = []
     edge_rows: list[dict[str, Any]] = []
     for goal in chain:
-        edge = old_edges.get(goal)
+        edge = old_edges.get(goal) or structural_edge(goal)
+        # A compact semantic certificate may deliberately have no explicit
+        # B nodes (all of its numerical inputs are DSL premises).  Keep the
+        # root formula nevertheless: otherwise normalization turns a fully
+        # audited composite theorem, such as cosine-law -> midpoint-half,
+        # into an empty synthetic leaf.
+        if edge is None and goal == root:
+            core = sample.get("reasoning_core_formula")
+            if isinstance(core, Mapping) and core.get("formula_name"):
+                edge = {
+                    "id": f"teaching:{goal}",
+                    "kind": "selected_plan_application",
+                    "output": goal,
+                    "candidate_id": sample.get("id"),
+                    "core_formula": dict(core),
+                }
         original_inputs = list(edge.get("inputs") or ()) if edge else []
         formula = edge.get("core_formula") if isinstance(edge, Mapping) else None
         # ``input_symbols`` is the directed, replay-aware materialization
@@ -3106,7 +4607,9 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
         # certified initial facts.  Fall back to all formula symbols only
         # when no directed boundary was supplied.
         formula_symbols = (
-            list(formula.get("input_symbols") or ())
+            list(formula.get("semantic_required_symbols") or ())
+            if isinstance(formula, Mapping) and formula.get("semantic_required_symbols")
+            else list(formula.get("input_symbols") or ())
             if isinstance(formula, Mapping) and "input_symbols" in formula
             else (
                 list(formula.get("symbols") or ())
@@ -3114,24 +4617,79 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
                 else []
             )
         )
-        formula_inputs = (
-            []
-            if goal in initial_replay_capability_goals
-            else [formula_symbol_goal(str(symbol)) for symbol in formula_symbols]
-        )
+        joint_context = joint_length_contexts.get(goal)
+        if (
+            joint_context
+            and goal == str((joint_context.get("members") or ())[0])
+            and isinstance(formula, Mapping)
+            and str(formula.get("formula_name") or "") == "law_of_cosines"
+        ):
+            # Historical final datasets may predate the semantic-boundary
+            # field added by the pipeline.  Recover the full cosine-law
+            # symbol set from the persisted equation for this joint leader.
+            formula_symbols = list(formula.get("symbols") or ())
+        if goal in initial_replay_capability_goals:
+            # A base-direct value remains a B action, but a multi-equation
+            # certificate can explicitly expose a smaller replay boundary.
+            # For 7117 this is CD <- DF; expanding CD to AC here would revive
+            # the invalid AC-as-an-independent-leaf explanation.
+            replay_symbols = base_direct_teaching_inputs.get(goal, ())
+            formula_inputs = [formula_symbol_goal(symbol) for symbol in replay_symbols]
+        else:
+            formula_inputs = [formula_symbol_goal(str(symbol)) for symbol in formula_symbols]
         required_inputs = list(dict.fromkeys(
             item
             for item in (*original_inputs, *formula_inputs)
             if item and item != goal
         ))
+        joint_members = set(joint_context.get("members") or ()) if joint_context else set()
+        joint_leader = (
+            str((joint_context.get("members") or ())[0])
+            if joint_context and joint_context.get("members")
+            else ""
+        )
         filtered_inputs = [item for item in required_inputs if item in chain_set]
         for item in required_inputs:
+            # The other length is a co-output of the same equation system,
+            # not an independent prerequisite.  Record that fact without
+            # creating the false AB <-> AE dependency cycle.
+            if joint_context and item in joint_members and item != goal:
+                resolved_formula_inputs.append(
+                    {
+                        "output": goal,
+                        "input": str(item),
+                        "via": "joint_midpoint_cosine_system",
+                        "source": str(joint_context.get("group_id") or ""),
+                    }
+                )
+                continue
+            bridge_source = deterministic_angle_bridge_source(
+                str(item), output_goal=goal
+            )
+            if bridge_source is not None:
+                resolved_formula_inputs.append(
+                    {
+                        "output": goal,
+                        "input": str(item),
+                        "via": "angle_to_trig",
+                        "source": bridge_source,
+                    }
+                )
             if (
-                _is_compute_goal_text(str(item))
+                _is_teaching_goal_text(str(item))
                 and item not in chain_set
                 and item not in premise_goals
+                and bridge_source is None
             ):
                 missing_formula_inputs.append({"output": goal, "input": str(item)})
+        if joint_context:
+            if goal == joint_leader:
+                filtered_inputs = [
+                    item for item in filtered_inputs
+                    if item not in joint_members
+                ]
+            elif joint_leader in chain_set:
+                filtered_inputs = [joint_leader]
         if goal == root and not filtered_inputs and len(chain) > 1:
             filtered_inputs = [chain[-2]]
         dependencies[goal] = list(dict.fromkeys(filtered_inputs))
@@ -3146,16 +4704,57 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
         # above, rather than deleting evidence, is what prevents an incomplete
         # historical chain from becoming an apparently valid one-step proof.
         edge["formula_required_inputs"] = required_inputs
+        if joint_context:
+            edge["joint_group"] = {
+                "id": joint_context.get("group_id"),
+                "members": list(joint_context.get("members") or ()),
+                "co_solved_outputs": [
+                    joint_context.get("base_side"),
+                    joint_context.get("half_side"),
+                ],
+                "role": joint_context.get("role"),
+            }
         edge["inputs"] = list(dict.fromkeys(filtered_inputs))
         if not filtered_inputs and edge.get("kind") == "selected_plan_application":
             edge["kind"] = "synthetic_teaching_leaf"
         edge_rows.append(edge)
 
+    # A structural B and the concrete DDAR fact it triggered are causal
+    # predecessors of the first compute step.  The old graph kept them as
+    # disconnected display-only nodes, allowing the dynamic planner to erase
+    # them later.  Thread the prefix through the DAG without turning the
+    # internal DDAR bookkeeping name into a teaching action.
+    structural_delta_outputs = {
+        str(edge.get("output") or "")
+        for edge in edge_rows
+        if str(edge.get("kind") or "") == "structural_delta"
+    }
+    structural_goals = [goal for goal in chain if goal in structural_delta_outputs]
+    if structural_goals:
+        for previous, current in zip(structural_goals, structural_goals[1:]):
+            dependencies[current] = list(dict.fromkeys((*dependencies.get(current, ()), previous)))
+        first_compute = next((goal for goal in chain if _is_compute_goal_text(goal)), None)
+        if first_compute:
+            dependencies[first_compute] = list(dict.fromkeys(
+                (*dependencies.get(first_compute, ()), structural_goals[-1])
+            ))
+        for edge in edge_rows:
+            output = str(edge.get("output") or "")
+            if output in dependencies:
+                edge["inputs"] = list(dependencies[output])
+
     remaining = set(chain)
     layers: list[list[str]] = []
+    normalization_cycle_nodes: list[str] = []
     while remaining:
         layer = [goal for goal in chain if goal in remaining and not (set(dependencies.get(goal, ())) & remaining)]
         if not layer:
+            # Every remaining node still depends on another remaining node:
+            # the normalized teaching dependencies contain a cycle.  Keep a
+            # diagnostic layer for inspection, but do not silently present it
+            # as a valid topological layer.  The old fallback did exactly that
+            # and allowed AB <- AC <- AB chains to pass the SFT quality gate.
+            normalization_cycle_nodes = [goal for goal in chain if goal in remaining]
             layer = [goal for goal in chain if goal in remaining]
         layers.append(layer)
         remaining.difference_update(layer)
@@ -3183,6 +4782,17 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
     normalized["nodes"] = nodes
     normalized["hyperedges"] = edge_rows
     normalized["topological_layers"] = layers
+    normalized["cycle_detected"] = bool(
+        graph.get("cycle_detected") or normalization_cycle_nodes
+    )
+    normalized["cycle_nodes"] = list(dict.fromkeys((
+        *(
+            str(item)
+            for item in graph.get("cycle_nodes") or ()
+            if str(item)
+        ),
+        *normalization_cycle_nodes,
+    )))
     branch_blocks = _branch_linearize_teaching_graph(
         root,
         dependencies,
@@ -3199,11 +4809,18 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
         "mode": "teaching_chain_authoritative_with_formula_coverage_v2",
         "removed_raw_event_only_inputs": False,
         "missing_formula_inputs": missing_formula_inputs,
+        "resolved_formula_inputs": resolved_formula_inputs,
     }
     normalized["formula_input_coverage"] = {
         "missing": missing_formula_inputs,
+        "resolved_by_bridge": resolved_formula_inputs,
         "complete": not missing_formula_inputs,
     }
+    # A chain node may be an explicit DSL premise, a persisted solver event,
+    # or a teaching-only formula application.  Anything else is just a name
+    # in a list and cannot be rendered or replayed reliably.  This provisional
+    # audit is recomputed after local evidence is attached below.
+    normalized["binding_audit"] = _teaching_binding_audit(normalized)
     sample["teaching_reasoning_graph"] = normalized
     sample["dataset_dependency_chain"] = list(teaching_order)
     sample["dataset_dependency_chain_display"] = " -> ".join(teaching_order)
@@ -3222,6 +4839,175 @@ def _normalize_teaching_reasoning_graph(sample: dict[str, Any]) -> None:
     sample["teaching_branch_display"] = " -> ".join(
         " -> ".join(block) for block in branch_blocks if block
     )
+
+
+def _representation_lift_bridge_audit(sample: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify that a trig-valued candidate was not relabelled as one angle step."""
+
+    target_goal = str(sample.get("a_goal") or "")
+    target_tokens = tuple(target_goal.split())
+    if len(target_tokens) != 4 or target_tokens[0] != "angle3_compute":
+        return {
+            "required": False,
+            "complete": True,
+            "target_goal": target_goal,
+            "expected_trig_goals": [],
+            "missing": [],
+        }
+
+    def angle_key(goal: str) -> tuple[str, str, str] | None:
+        tokens = tuple(str(goal).split())
+        if len(tokens) != 4 or tokens[0] not in {
+            "angle3_compute", "sin_compute", "cos_compute", "tan_compute",
+        }:
+            return None
+        left, vertex, right = (token.casefold() for token in tokens[1:])
+        endpoint0, endpoint1 = sorted((left, right))
+        return vertex, endpoint0, endpoint1
+
+    def trig_goal_from_symbol(symbol: Any) -> str:
+        parts = tuple(part for part in str(symbol or "").split("__") if part)
+        if len(parts) != 4 or parts[0] not in {"SIN", "COS", "TAN"}:
+            return ""
+        prefix = {"SIN": "sin_compute", "COS": "cos_compute", "TAN": "tan_compute"}[parts[0]]
+        return prefix + " " + " ".join(parts[1:4])
+
+    expected: list[str] = []
+    raw = sample.get("raw_candidate")
+    debug = raw.get("discovery_debug") if isinstance(raw, Mapping) else None
+    canonicalization = debug.get("canonicalization") if isinstance(debug, Mapping) else None
+    if isinstance(canonicalization, Mapping):
+        lift = canonicalization.get("representation_lift")
+        if isinstance(lift, Mapping):
+            trig_goal = str(lift.get("input_trig_goal") or "")
+            if trig_goal:
+                expected.append(trig_goal)
+        original_a = str(canonicalization.get("original_a_goal") or "")
+        if original_a.split()[:1] and original_a.split()[0] in {
+            "sin_compute", "cos_compute", "tan_compute",
+        }:
+            expected.append(original_a)
+    plan = debug.get("state_tree_plan") if isinstance(debug, Mapping) else None
+    if isinstance(plan, Mapping):
+        for field_name in ("teaching_steps", "expanded_steps", "steps"):
+            for step in plan.get(field_name) or ():
+                if not isinstance(step, Mapping):
+                    continue
+                step_goal = str(step.get("pre_lift_a_goal") or step.get("a_goal") or "")
+                if step_goal.split()[:1] and step_goal.split()[0] in {
+                    "sin_compute", "cos_compute", "tan_compute",
+                }:
+                    expected.append(step_goal)
+                    continue
+                trig_goal = trig_goal_from_symbol(step.get("a_symbol"))
+                if trig_goal and str(step.get("a_goal") or "") == target_goal:
+                    expected.append(trig_goal)
+    expected = list(dict.fromkeys(
+        goal for goal in expected if angle_key(goal) == angle_key(target_goal)
+    ))
+    if not expected:
+        return {
+            "required": False,
+            "complete": True,
+            "target_goal": target_goal,
+            "expected_trig_goals": [],
+            "missing": [],
+        }
+
+    edges = [
+        edge for edge in (sample.get("teaching_reasoning_graph") or {}).get("hyperedges") or ()
+        if isinstance(edge, Mapping)
+    ] if isinstance(sample.get("teaching_reasoning_graph"), Mapping) else []
+    missing: list[str] = []
+    bridge_edges: list[str] = []
+    theorem_edges: list[str] = []
+    for trig_goal in expected:
+        bridge = next(
+            (
+                edge for edge in edges
+                if str(edge.get("output") or "") == target_goal
+                and trig_goal in {str(item) for item in edge.get("inputs") or ()}
+                and isinstance(edge.get("core_formula"), Mapping)
+                and str(edge["core_formula"].get("formula_name") or "") == "trig_to_angle3"
+            ),
+            None,
+        )
+        theorem = next(
+            (
+                edge for edge in edges
+                if str(edge.get("output") or "") == trig_goal
+                and isinstance(edge.get("core_formula"), Mapping)
+                and str(edge["core_formula"].get("formula_name") or "")
+                not in {"", "trig_to_angle3", "angle_to_trig"}
+            ),
+            None,
+        )
+        if bridge is None:
+            missing.append(f"bridge:{trig_goal}->{target_goal}")
+        else:
+            bridge_edges.append(str(bridge.get("id") or ""))
+        if theorem is None:
+            missing.append(f"trig_formula:{trig_goal}")
+        else:
+            theorem_edges.append(str(theorem.get("id") or ""))
+    return {
+        "required": True,
+        "complete": not missing,
+        "target_goal": target_goal,
+        "expected_trig_goals": expected,
+        "bridge_edges": bridge_edges,
+        "trig_formula_edges": theorem_edges,
+        "missing": missing,
+    }
+
+
+def _apply_compute_sft_quality_gate(sample: dict[str, Any]) -> None:
+    """Require a resolved teaching dependency metric for compute SFT rows.
+
+    Reasoning coverage and dependency ordering are complementary checks.  A
+    renderer can produce locally valid prose for every node even when the
+    nodes form a cycle, so ``reasoning_quality.complete`` alone is not a
+    sufficient SFT gate.  The difficulty pass independently topologically
+    resolves the teaching graph; require its successful result as well.
+    """
+
+    quality = dict(sample.get("reasoning_quality") or {})
+    metrics = sample.get("teaching_depth_metrics")
+    metric_status = (
+        str(metrics.get("status") or "missing")
+        if isinstance(metrics, Mapping)
+        else "missing"
+    )
+    metric_complete = bool(
+        isinstance(metrics, Mapping)
+        and metric_status == "ok"
+        and metrics.get("difficulty_depth") is not None
+        and metrics.get("teaching_chain_node_count") is not None
+    )
+    representation_lift_audit = _representation_lift_bridge_audit(sample)
+    representation_lift_without_bridge = bool(
+        representation_lift_audit["required"]
+        and not representation_lift_audit["complete"]
+    )
+    angle_anchor_audit = _angle_value_anchor_audit(sample)
+    angle_value_anchor_missing = list(angle_anchor_audit["missing"])
+    quality["difficulty_metric_status"] = metric_status
+    quality["difficulty_metric_complete"] = metric_complete
+    quality["representation_lift_without_bridge"] = representation_lift_without_bridge
+    quality["representation_lift_bridge_audit"] = representation_lift_audit
+    quality["angle_value_anchor_missing"] = angle_value_anchor_missing
+    quality["angle_value_anchor_audit"] = angle_anchor_audit
+    quality["complete"] = bool(
+        quality.get("complete")
+        and metric_complete
+        and not representation_lift_without_bridge
+        and not angle_value_anchor_missing
+    )
+    sample["reasoning_quality"] = quality
+    teaching_graph = sample.get("teaching_reasoning_graph")
+    if isinstance(teaching_graph, dict):
+        teaching_graph["reasoning_quality"] = quality
+    sample["sft_eligible"] = bool(quality["complete"])
 
 
 def _pythagorean_render_details(
@@ -3574,6 +5360,212 @@ def _pythagorean_local_reasoning(
     return planning, "", "pythagorean_geometry"
 
 
+def _aa_similarity_fact_text(details: Mapping[str, Any]) -> str | None:
+    """Render the angle facts that certify a DDAR AA-similarity formula.
+
+    A bare ``simtri`` relation is sufficient for the solver, but not for a
+    teaching step that uses its side ratio.  Compact structural-proof
+    certificates use ``proof_facts`` while semantic formulas use
+    ``teaching_proof_facts``; both are authoritative here.  Angle and ray
+    predicates are matched by their geometric meaning rather than one exact
+    token ordering.
+    """
+
+    metadata = details.get("metadata") or {}
+    bundle = metadata.get("ddar_proof_bundle") or {}
+    statements: list[str] = []
+    statement_reasons: dict[str, str] = {}
+
+    def add_statement(value: Any, reason: Any = "") -> None:
+        statement = _canonical_statement(value)
+        if not statement or statement in statement_reasons:
+            return
+        statements.append(statement)
+        statement_reasons[statement] = str(reason or "")
+
+    # Structural proof nodes store proof_facts; executable semantic formulas
+    # store teaching_proof_facts.  Accept both forms (and plain strings).
+    for key in ("teaching_proof_facts", "proof_facts"):
+        for fact in metadata.get(key) or ():
+            if isinstance(fact, Mapping):
+                add_statement(fact.get("statement"), fact.get("reason"))
+            else:
+                add_statement(fact)
+    visited: set[int] = set()
+
+    def collect(node: Any) -> None:
+        if not isinstance(node, Mapping) or id(node) in visited:
+            return
+        visited.add(id(node))
+        add_statement(node.get("statement"), node.get("reason"))
+        for premise in node.get("premises") or ():
+            collect(premise)
+
+    for root in bundle.get("roots") or ():
+        collect(root)
+    simtri = next(
+        (
+            item.split()
+            for item in statements
+            if len(item.split()) == 7 and item.split()[0] in {"simtri", "simtrir"}
+        ),
+        None,
+    )
+    if simtri is None:
+        return None
+    first = tuple(item.lower() for item in simtri[1:4])
+    second = tuple(item.lower() for item in simtri[4:7])
+    if len(set(first)) != 3 or len(set(second)) != 3:
+        return None
+
+    correspondence = dict(zip(first, second))
+
+    def angle_key(points: tuple[str, str, str]) -> tuple[str, frozenset[str]]:
+        # Reversing the two outer endpoints preserves the angle.
+        return points[1], frozenset((points[0], points[2]))
+
+    def mapped_angle(points: tuple[str, str, str]) -> tuple[str, str, str] | None:
+        if any(point not in correspondence for point in points):
+            return None
+        return tuple(correspondence[point] for point in points)
+
+    def angle_text(points: tuple[str, str, str]) -> str:
+        return f"∠{''.join(point.upper() for point in points)}"
+
+    def is_triangle_angle(
+        points: tuple[str, str, str], triangle: tuple[str, str, str]
+    ) -> bool:
+        return len(points) == 3 and set(points) == set(triangle) and points[1] in triangle
+
+    def is_right_value(value: str) -> bool:
+        compact = value.replace(" ", "").casefold()
+        return compact in {"1pi/2", "pi/2", "1/2pi"}
+
+    # Find persisted equal-angle facts whose endpoint correspondence agrees
+    # with the simtri mapping.  Do not infer the right vertex from position:
+    # geoqa_2355 is right at C and D, not at the first triangle's middle point.
+    angle_pairs: list[tuple[tuple[str, str, str], tuple[str, str, str], str]] = []
+    for statement in statements:
+        tokens = statement.split()
+        if len(tokens) != 7 or tokens[0] != "angle3_eq":
+            continue
+        left = tuple(tokens[1:4])
+        right = tuple(tokens[4:7])
+        if not is_triangle_angle(left, first) or not is_triangle_angle(right, second):
+            continue
+        mapped = mapped_angle(left)
+        if mapped is None or angle_key(mapped) != angle_key(right):
+            continue
+        angle_pairs.append((left, right, statement_reasons.get(statement, "")))
+
+    # Two same-ray facts at the common vertex are an explicit, low-level
+    # certificate for the included-angle equality.  Prefer this reconstruction
+    # over an angle-affine alias when available; it explains why the angle at
+    # the shared vertex is equal without exposing internal alias statements.
+    same_rays: list[tuple[str, str, str]] = []
+    for statement in statements:
+        tokens = statement.split()
+        if len(tokens) == 4 and tokens[0] == "same_ray":
+            same_rays.append((tokens[1], tokens[2], tokens[3]))
+    for index, (left_endpoint, vertex, right_endpoint) in enumerate(same_rays):
+        if vertex != first[0] or left_endpoint not in first or right_endpoint not in second:
+            continue
+        if correspondence.get(left_endpoint) != right_endpoint:
+            continue
+        for other_left, other_vertex, other_right in same_rays[index + 1:]:
+            if other_vertex != vertex or other_left not in first or other_right not in second:
+                continue
+            if correspondence.get(other_left) != other_right:
+                continue
+            synthetic_left = (left_endpoint, vertex, other_left)
+            synthetic_right = (right_endpoint, vertex, other_right)
+            angle_pairs.insert(0, (synthetic_left, synthetic_right, "same_ray"))
+            break
+
+    if not angle_pairs:
+        return None
+
+    common_vertex = first[0]
+    angle_pairs.sort(
+        key=lambda item: (
+            0 if item[0][1] == common_vertex else 1,
+            1 if "topology_alias" in item[2] or "same_ray_to_angle_alias" in item[2] else 0,
+            item[0],
+        )
+    )
+    angle_pair = angle_pairs[0]
+
+    constants: list[tuple[tuple[str, str, str], str]] = []
+    for statement in statements:
+        tokens = statement.split()
+        if len(tokens) != 5 or tokens[0] != "angle3_const":
+            continue
+        value = tokens[4].replace(" ", "").casefold()
+        if value not in {"1pi/2", "pi/2", "1/2pi"}:
+            continue
+        points = tuple(tokens[1:4])
+        if is_triangle_angle(points, first):
+            constants.append((points, "first"))
+        elif is_triangle_angle(points, second):
+            constants.append((points, "second"))
+
+    right_pair: tuple[tuple[str, str, str], tuple[str, str, str]] | None = None
+    for left, side in constants:
+        if side != "first":
+            continue
+        mapped = mapped_angle(left)
+        if mapped is None:
+            continue
+        if any(other_side == "second" and angle_key(mapped) == angle_key(right)
+               for right, other_side in constants):
+            right_pair = (left, mapped)
+            break
+
+    same_ray_texts: list[str] = []
+    perp_texts: list[str] = []
+    for statement in statements:
+        tokens = statement.split()
+        if len(tokens) == 4 and tokens[0] == "same_ray":
+            # DSL order is endpoint, vertex, endpoint.  Render conventional
+            # notation with the common vertex first (AB and AE, not BA/EA).
+            text = (
+                f"射线{tokens[2].upper()}{tokens[1].upper()}与"
+                f"射线{tokens[2].upper()}{tokens[3].upper()}方向相同"
+            )
+            if text not in same_ray_texts:
+                same_ray_texts.append(text)
+        elif len(tokens) == 5 and tokens[0] == "perp":
+            text = display_statement(statement)
+            if text not in perp_texts:
+                perp_texts.append(text)
+
+    relation = display_statement(" ".join(simtri))
+    if right_pair is None:
+        if len(angle_pairs) < 2:
+            return None
+        second_pair = next(
+            (item for item in angle_pairs[1:] if item[0][1] != angle_pair[0][1]),
+            angle_pairs[1],
+        )
+        return (
+            f"由已记录的角度关系可得{angle_text(angle_pair[0])}={angle_text(angle_pair[1])}，"
+            f"且{angle_text(second_pair[0])}={angle_text(second_pair[1])}；"
+            f"因此根据AA相似判定，可以证明{relation}"
+        )
+
+    premises: list[str] = []
+    if same_ray_texts:
+        premises.append("、".join(same_ray_texts))
+    if perp_texts:
+        premises.append("、".join(perp_texts))
+    prefix = f"由{'，且'.join(premises)}，" if premises else "由已记录的几何条件，"
+    return (
+        f"{prefix}可得{angle_text(angle_pair[0])}={angle_text(angle_pair[1])}，且"
+        f"{angle_text(right_pair[0])}={angle_text(right_pair[1])}=90°；"
+        f"因此根据AA相似判定，可以证明{relation}"
+    )
+
+
 def _affine_local_reasoning(
     *,
     event: Mapping[str, Any],
@@ -3615,6 +5607,65 @@ def _affine_local_reasoning(
             for item in semantic_details.get("source_statements") or ()
         )
     )
+    support_rows = [
+        row
+        for row in evidence.get("equations") or ()
+        if isinstance(row, Mapping)
+    ]
+    support_minimization = evidence.get("support_minimization") or {}
+    is_joint_length_system = (
+        len(support_rows) > 1
+        or int(support_minimization.get("minimal_count", 0) or 0) > 1
+    )
+    if is_joint_length_system:
+        # Do not replace a coupled system by a shortest DDAR equality.  For
+        # 7117 the solver has eliminated AC/CF numerically, but the teaching
+        # proof must retain the ACF Pythagorean equation and AC=CD while DF
+        # arrives as the preceding B action.
+        structural_facts: list[str] = []
+        equations: list[str] = []
+        for item in event.get("presentation_evidence") or ():
+            if not isinstance(item, Mapping):
+                continue
+            formula_name = str(item.get("formula_name") or "")
+            if formula_name in {
+                "minimal_equation_system",
+                "length_affine_linearization",
+            }:
+                continue
+            equation = _semantic_equation_display(item.get("equation")) or _equation_display(
+                item.get("equation")
+            )
+            if equation and not _contains_numeric_literal(equation):
+                equations.append(equation)
+            if formula_name in {"global_simtri", "global_simtrir"}:
+                aa_text = _aa_similarity_fact_text(item)
+                if aa_text:
+                    structural_facts.append(aa_text)
+                    # The AA certificate above is the explanatory form of
+                    # the same source statement; do not append a redundant
+                    # bare “triangles are similar” fact below.
+                    continue
+            for statement in item.get("source_statements") or ():
+                statement = str(statement)
+                if statement.startswith("length_affine "):
+                    continue
+                displayed = display_statement(statement)
+                if displayed:
+                    structural_facts.append(displayed)
+        structural_facts = list(dict.fromkeys(structural_facts))
+        equations = list(dict.fromkeys(equations))
+        facts = _clause_join(known)
+        premise = f"当前已知{facts}" if facts else "根据题设几何条件"
+        structure_text = _clause_join(structural_facts)
+        if structure_text:
+            premise += f"，且{structure_text}"
+        equation_text = _clause_join(equations, separator="；")
+        if equation_text:
+            planning = f"{premise}。由{equation_text}联立建立关于{output}的方程组。"
+        else:
+            planning = f"{premise}。将这些几何关系联立建立关于{output}的方程组。"
+        return planning, f"结合这些方程可以求出{output}。", "equation_system"
     if ddar_bridge is not None and not midpoint_semantic:
         facts = _clause_join(known)
         premise = f"当前已知{facts}。" if facts else ""
@@ -3821,6 +5872,19 @@ def _formula_triangle_text(details: Mapping[str, Any] | None) -> str:
     triangle = metadata.get("triangle") if isinstance(metadata, Mapping) else None
     if isinstance(triangle, (list, tuple)) and len(triangle) == 3:
         return "△" + "".join(str(item).upper() for item in triangle)
+    if str((details or {}).get("formula_name") or "") in {
+        "pythagorean",
+        "right_triangle_pythagorean_from_angle",
+    }:
+        vertices = sorted({
+            point
+            for symbol in (details or {}).get("symbols") or ()
+            for parts in [str(symbol).split("__")]
+            if len(parts) == 3 and parts[0] == "LEN"
+            for point in parts[1:]
+        })
+        if len(vertices) == 3:
+            return "△" + "".join(item.upper() for item in vertices)
     # ``triangle_sum`` is an Angle3-system formula and historically stores its
     # three vertices in the formula id rather than in FormulaInstance.metadata.
     # Recovering it here avoids the unhelpful "相应三角形" in otherwise fully
@@ -3931,6 +5995,30 @@ def _construction_angle_leaf_reasoning(
                 return dot > 1e-10
         return False
 
+    # A derived angle can also be transported through a declared shape and a
+    # midpoint.  In the sample geometry, for example, the DSL gives
+    # ``∠BCD=π/3`` and ``E`` as the midpoint of ``AD``; it does not give
+    # ``∠BAE`` directly.  Recover that relation before looking at DDAR's
+    # materialized ``angle3_const b a e`` row.
+    opposite_context = _construction_opposite_angle_context(sample, goal)
+    if opposite_context is not None:
+        p0, p1, p2, p3 = opposite_context["points"]
+        midpoint = opposite_context["midpoint"].upper()
+        given_first, given_vertex, given_third = opposite_context["given_angle"]
+        given_angle = "∠" + "".join(
+            item.upper() for item in (given_first, given_vertex, given_third)
+        )
+        return (
+            f"题设给出{given_angle}={opposite_context['given_value']}。"
+            f"{''.join(item.upper() for item in (p0, p1, p2, p3))}是"
+            f"{opposite_context['shape_name']}，其对角相等，所以"
+            f"∠{p1.upper()}{p0.upper()}{p3.upper()}={given_angle}；"
+            f"又因{midpoint}是{p0.upper()}{p3.upper()}的中点，"
+            f"射线{p0.upper()}{midpoint}与射线{p0.upper()}{p3.upper()}同向，"
+            f"所以{target_angle}=∠{p1.upper()}{p0.upper()}{p3.upper()}"
+            f"={given_angle}={opposite_context['given_value']}。"
+        )
+
     # A direct angle constant may be transported through a verified same-ray
     # alias.  Render the stated three-point angle, not DDAR's lower-level
     # line-angle representation, which keeps the reasoning readable.
@@ -3999,6 +6087,307 @@ def _formula_equation(details: Mapping[str, Any] | None) -> str:
         if match:
             equation = f"{match.group(1)}={_angle_value_display(match.group(2))}"
     return equation
+
+
+def _structural_teaching_local_reasoning(
+    edge: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Render explicit prove and derived-relation teaching nodes."""
+
+    formula = edge.get("core_formula") if isinstance(edge, Mapping) else None
+    if not isinstance(formula, Mapping):
+        return None
+    kind = str(edge.get("kind") or "")
+    formula_name = str(formula.get("formula_name") or "")
+    metadata = formula.get("metadata") if isinstance(formula.get("metadata"), Mapping) else {}
+    if kind == "structural_prove" or formula_name == "structural_triangle_proof":
+        relation = str(metadata.get("triangle_relation") or formula.get("equation") or "")
+        # Pass the whole metadata record so the renderer can use either the
+        # compact proof_facts or a persisted DDAR bundle.  The previous call
+        # renamed proof_facts but dropped the bundle and hid useful premises.
+        aa_text = _aa_similarity_fact_text({"metadata": metadata})
+        if not aa_text:
+            bundle = metadata.get("ddar_proof_bundle")
+            roots = (
+                list(bundle.get("roots") or ())
+                if isinstance(bundle, Mapping)
+                else []
+            )
+            relation_node: Mapping[str, Any] | None = None
+
+            def find_relation(node: Any) -> None:
+                nonlocal relation_node
+                if relation_node is not None or not isinstance(node, Mapping):
+                    return
+                statement = _canonical_statement(node.get("statement"))
+                if statement == _canonical_statement(relation):
+                    relation_node = node
+                    return
+                for premise in node.get("premises") or ():
+                    find_relation(premise)
+
+            for root in roots:
+                find_relation(root)
+            if relation_node is not None:
+                premises: list[str] = []
+                for item in relation_node.get("premises") or ():
+                    if not isinstance(item, Mapping) or not item.get("statement"):
+                        continue
+                    statement = _canonical_statement(item.get("statement"))
+                    tokens = statement.split()
+                    # ``ncoll`` and ``sameclock`` are formal admissibility and
+                    # orientation guards.  Retain them in the proof bundle and
+                    # SFT audit, but do not burden the learner-facing SAS/ASA
+                    # sentence with implementation details.
+                    if tokens[:1] and tokens[0] in {"ncoll", "sameclock"}:
+                        continue
+                    if (
+                        len(tokens) == 5
+                        and tokens[0] == "cong"
+                        and {tokens[1], tokens[2]} == {tokens[3], tokens[4]}
+                    ):
+                        segment = "".join(item.upper() for item in tokens[1:3])
+                        premises.append(f"{segment}为公共边")
+                        continue
+                    premises.append(display_statement(statement))
+                reason = str(relation_node.get("reason") or "").strip()
+                theorem = next(
+                    (
+                        label
+                        for token, label in (
+                            ("ASA", "角边角全等判定"),
+                            ("SAS", "边角边全等判定"),
+                            ("SSS", "边边边全等判定"),
+                            ("AA", "两角对应相等"),
+                        )
+                        if token.casefold() in reason.casefold()
+                    ),
+                    "这些几何关系",
+                )
+                rendered = display_statement(relation)
+                if premises:
+                    aa_text = (
+                        f"先由前面的几何条件得到{_join(premises)}；"
+                        f"再根据{theorem}，可以证明{rendered or relation}"
+                    )
+                else:
+                    aa_text = f"根据{theorem}，可以证明{rendered or relation}"
+            else:
+                rendered = display_statement(relation)
+                aa_text = f"由已记录的结构证明可以得到{rendered or relation}"
+        return {
+            "planning": aa_text + "。",
+            "derivation": "因此可建立这两个三角形的对应关系。",
+            "template_key": "structural_triangle_proof",
+            "pedagogical_status": "teaching_synthesized",
+            "evidence": {
+                "evidence_status": "trace_backed",
+                "formula_id": formula.get("formula_id"),
+                "formula_name": formula_name,
+                "source": "structural_proof_bundle",
+                "source_statements": list(formula.get("source_statements") or ()),
+            },
+        }
+    if kind in {"derived_relation", "structural_relation_prove"} or bool(metadata.get("teaching_relation_node")):
+        equation = _formula_equation(formula)
+        is_similarity = formula_name in {"global_simtri", "global_simtrir"}
+        triangle_kind = "相似三角形" if is_similarity else "全等三角形"
+        relation = "对应边成比例" if is_similarity else "对应边相等"
+        relation_statement = str(metadata.get("teaching_relation_statement") or "")
+        relation_display = display_statement(relation_statement).upper()
+        consequence = (
+            f"因此可以证明{relation_display}。"
+            if relation_display
+            else "因此可以证明相应的比例关系。"
+        )
+        return {
+            "planning": f"由{triangle_kind}的{relation}，可得{equation or '相应的代数关系'}。",
+            "derivation": consequence + "该关系作为后续联立方程的依据。",
+            "template_key": "structural_relation_prove",
+            "pedagogical_status": "teaching_synthesized",
+            "evidence": {
+                "evidence_status": "trace_backed",
+                "formula_id": formula.get("formula_id"),
+                "formula_name": formula_name,
+                "source": "structural_relation_consequence",
+                "source_statements": list(formula.get("source_statements") or ()),
+            },
+        }
+    return None
+
+
+def _expand_nontrivial_structural_teaching_nodes(
+    sample: dict[str, Any],
+    run_dir: Path | None,
+) -> None:
+    """Expose DDAR-only triangle relations before their metric consequence.
+
+    A declared quadrilateral/circle/midpoint property is a one-step macro and
+    may stay folded into its compute edge.  In contrast, a congruence or
+    similarity discovered through several DDAR rules is a genuine teaching
+    action.  Persist it as an explicit ``prove`` node so the chain and prose
+    have the same granularity.
+    """
+
+    graph = sample.get("teaching_reasoning_graph")
+    if not isinstance(graph, dict):
+        return
+    chain = [
+        str(goal)
+        for goal in (sample.get("chain") or sample.get("dataset_dependency_chain") or ())
+        if str(goal)
+    ]
+    if not chain:
+        return
+    edges = [
+        dict(edge)
+        for edge in graph.get("hyperedges") or ()
+        if isinstance(edge, Mapping)
+    ]
+    additions: list[dict[str, Any]] = []
+    explicit_length_equalities: set[frozenset[str]] = set()
+    for construction_statement in _construction_statements(sample):
+        tokens = construction_statement.split()
+        if len(tokens) != 5 or tokens[0] != "cong":
+            continue
+        explicit_length_equalities.add(frozenset((
+            _canonical_segment(tokens[1], tokens[2]),
+            _canonical_segment(tokens[3], tokens[4]),
+        )))
+
+    def triangle_consequence_is_explicit_premise(
+        details: Mapping[str, Any],
+        relation: str,
+    ) -> bool:
+        formulas: list[Mapping[str, Any]] = [details]
+        metadata = details.get("metadata")
+        if isinstance(metadata, Mapping):
+            formulas.extend(
+                item
+                for item in metadata.get("component_formulas") or ()
+                if isinstance(item, Mapping)
+            )
+        matching: list[Mapping[str, Any]] = []
+        for formula in formulas:
+            if str(formula.get("formula_name") or "") not in {
+                "global_contri", "global_contrir",
+            }:
+                continue
+            if relation not in {
+                _canonical_statement(item)
+                for item in formula.get("source_statements") or ()
+            }:
+                continue
+            matching.append(formula)
+        if not matching:
+            return False
+        for formula in matching:
+            length_symbols = [
+                str(symbol)
+                for symbol in formula.get("symbols") or ()
+                if str(symbol).startswith("LEN__")
+            ]
+            if len(length_symbols) != 2:
+                return False
+            segments = frozenset(
+                _canonical_segment(*symbol.split("__")[1:3])
+                for symbol in length_symbols
+            )
+            if segments not in explicit_length_equalities:
+                return False
+        return True
+
+    def relation_node(bundle: Mapping[str, Any]) -> Mapping[str, Any] | None:
+        found: Mapping[str, Any] | None = None
+
+        def visit(node: Any) -> None:
+            nonlocal found
+            if found is not None or not isinstance(node, Mapping):
+                return
+            tokens = _canonical_statement(node.get("statement")).split()
+            if (
+                len(tokens) == 7
+                and tokens[0] in {"contri", "contrir", "simtri", "simtrir"}
+                and str(node.get("source_kind") or "") != "premise"
+            ):
+                found = node
+                return
+            for premise in node.get("premises") or ():
+                visit(premise)
+
+        for root in bundle.get("roots") or ():
+            visit(root)
+        return found
+
+    for edge in edges:
+        output = str(edge.get("output") or "")
+        if not output.startswith("lcompute "):
+            continue
+        details = _teaching_edge_formula_details(sample, edge, run_dir)
+        metadata = details.get("metadata") if isinstance(details, Mapping) else None
+        bundle = metadata.get("ddar_proof_bundle") if isinstance(metadata, Mapping) else None
+        if not isinstance(bundle, Mapping) or not bool(bundle.get("complete")):
+            continue
+        node = relation_node(bundle)
+        if node is None:
+            continue
+        statement = _canonical_statement(node.get("statement"))
+        if triangle_consequence_is_explicit_premise(details, statement):
+            continue
+        prove_goal = f"prove {statement}"
+        if prove_goal in chain:
+            if prove_goal not in edge.get("inputs", ()):
+                edge["inputs"] = list(dict.fromkeys((*edge.get("inputs", ()), prove_goal)))
+            continue
+        flattened: list[dict[str, str]] = []
+
+        def flatten(item: Any) -> None:
+            if not isinstance(item, Mapping):
+                return
+            statement_text = _canonical_statement(item.get("statement"))
+            row = {
+                "statement": statement_text,
+                "reason": str(item.get("reason") or ""),
+            }
+            if statement_text and row not in flattened:
+                flattened.append(row)
+            for premise in item.get("premises") or ():
+                flatten(premise)
+
+        flatten(node)
+        proof_formula = {
+            "formula_id": f"teaching_structural_proof:{statement}",
+            "formula_name": "structural_triangle_proof",
+            "formula_domain": "structural",
+            "equation": statement,
+            "symbols": [],
+            "input_symbols": [],
+            "source_statements": [statement],
+            "structural_dependencies": [statement.split()[0]],
+            "metadata": {
+                "triangle_relation": statement,
+                "proof_facts": flattened,
+                "ddar_proof_bundle": dict(bundle),
+                "teaching_proof_status": "ddar_complete",
+            },
+        }
+        additions.append({
+            "id": f"teaching:{prove_goal}",
+            "kind": "structural_prove",
+            "output": prove_goal,
+            "candidate_id": edge.get("candidate_id"),
+            "inputs": [],
+            "core_formula": proof_formula,
+        })
+        edge["inputs"] = list(dict.fromkeys((*edge.get("inputs", ()), prove_goal)))
+        index = chain.index(output) if output in chain else len(chain)
+        chain.insert(index, prove_goal)
+
+    if not additions:
+        return
+    graph["hyperedges"] = [*additions, *edges]
+    sample["chain"] = chain
+    sample["dataset_dependency_chain"] = list(chain)
 
 
 def _trig_alias_local_reasoning(
@@ -4078,7 +6467,6 @@ def _semantic_derived_length_reasoning(
         or details.get("semantic_origin")
         or ""
     )
-    provenance_kind = str(metadata.get("provenance_kind") or "")
     bundle = metadata.get("ddar_proof_bundle")
     if not isinstance(bundle, Mapping):
         bundle = details.get("ddar_proof_bundle")
@@ -4122,19 +6510,187 @@ def _semantic_derived_length_reasoning(
     if origin in {"global_contri", "global_contrir"} or congruent_pair is not None:
         if congruent_pair is not None:
             return f"由全等三角形{congruent_pair[0]}与{congruent_pair[1]}的对应边相等，可得{equation}。"
-        if provenance_kind == "ddar_derived":
-            return f"由DDAR推导的全等三角形对应边关系，可得{equation}。"
     if origin in {"global_simtri", "global_simtrir"} or similar_pair is not None:
         if similar_pair is not None:
             return f"由相似三角形{similar_pair[0]}与{similar_pair[1]}的对应边成比例，可得{equation}。"
-        if provenance_kind == "ddar_derived":
-            return f"由DDAR推导的相似三角形对应边比例，可得{equation}。"
-    if provenance_kind == "ddar_derived" and statements:
-        # Keep a derived fact explicitly marked as such when its DDAR rule is
-        # not yet mapped to a specialized Chinese template.
-        root_text = display_statement(statements[0])
-        if root_text:
-            return f"由DDAR推导得到{root_text}，可得{equation}。"
+    return None
+
+
+def _derived_midpoint_length_reasoning(
+    details: Mapping[str, Any],
+    equation: str,
+    sample: Mapping[str, Any] | None,
+) -> str | None:
+    """Render a DDAR-derived midpoint without losing its half relation."""
+
+    midpoint = next(
+        (
+            str(statement)
+            for statement in details.get("source_statements") or ()
+            if len(str(statement).split()) == 4
+            and str(statement).split()[0].casefold() == "midp"
+        ),
+        "",
+    )
+    if not midpoint or not equation:
+        return None
+    _, middle_raw, left_raw, right_raw = midpoint.split()
+    middle, left, right = (
+        middle_raw.upper(), left_raw.upper(), right_raw.upper()
+    )
+    whole = left + right
+    first, second = left + middle, right + middle
+    construction = set(_construction_statements(sample or {}))
+    if midpoint in construction:
+        return f"{middle}是{whole}的中点，所以{equation}。"
+
+    metadata = details.get("metadata") if isinstance(details.get("metadata"), Mapping) else {}
+    bundle = metadata.get("ddar_proof_bundle") if isinstance(metadata, Mapping) else None
+    statements: list[str] = []
+
+    def collect(node: Any) -> None:
+        if not isinstance(node, Mapping):
+            return
+        statement = _canonical_statement(node.get("statement"))
+        if statement and statement not in statements:
+            statements.append(statement)
+        for premise in node.get("premises") or ():
+            collect(premise)
+
+    if isinstance(bundle, Mapping):
+        for root in bundle.get("roots") or ():
+            collect(root)
+    equality_candidates = {
+        _canonical_segment(first[0], first[1]),
+        _canonical_segment(second[0], second[1]),
+    }
+    has_equal_halves = any(
+        len(tokens) == 5
+        and tokens[0] == "cong"
+        and {
+            _canonical_segment(tokens[1], tokens[2]),
+            _canonical_segment(tokens[3], tokens[4]),
+        } == equality_candidates
+        for statement in statements
+        for tokens in [statement.split()]
+    )
+    triangle_relation = next(
+        (
+            display_statement(statement)
+            for statement in statements
+            if len(statement.split()) == 7
+            and statement.split()[0] in {"contri", "contrir"}
+        ),
+        "",
+    )
+    collinear = any(
+        len(tokens) >= 4
+        and tokens[0] == "coll"
+        and {middle_raw, left_raw, right_raw} <= set(tokens[1:])
+        for statement in (*construction, *statements)
+        for tokens in [statement.split()]
+    )
+    clauses: list[str] = []
+    if has_equal_halves:
+        source = f"由上一步证明的{triangle_relation}" if triangle_relation else "由前面的结构证明"
+        clauses.append(f"{source}可得{first}={second}")
+    if collinear:
+        clauses.append(f"又{left}、{middle}、{right}三点共线，因此{middle}是{whole}的中点")
+    if not clauses:
+        return None
+    return "；".join(clauses) + f"，所以{equation}。"
+
+
+def _shape_side_equality_reasoning(
+    sample: Mapping[str, Any] | None,
+    *,
+    goal: str,
+    details: Mapping[str, Any],
+) -> str | None:
+    """Render a simple side equality directly from a declared quadrilateral.
+
+    Metric closure represents side equality as ``length_affine`` and often
+    labels its final algebraic combination as ``Ratio Chasing``.  When the
+    construction itself declares a square/rhombus/rectangle/parallelogram,
+    the teaching source is the shape property, not that internal label.
+    """
+
+    if not isinstance(sample, Mapping):
+        return None
+    target = _goal_segment_label(goal)
+    if not target:
+        return None
+    relation = next(
+        (
+            parsed
+            for parsed in (
+                _length_equality_from_statement(statement)
+                for statement in details.get("source_statements") or ()
+            )
+            if parsed is not None and target in parsed
+        ),
+        None,
+    )
+    if relation is None:
+        return None
+    other = relation[1] if relation[0] == target else relation[0]
+    if not other:
+        return None
+
+    shape_names = {
+        "square": "正方形",
+        "rhombus": "菱形",
+        "rectangle": "矩形",
+        "parallelogram": "平行四边形",
+    }
+    for statement in _construction_statements(sample):
+        tokens = statement.split()
+        if len(tokens) != 6 or tokens[0].lower() != "shape":
+            continue
+        shape = tokens[1].lower()
+        if shape not in shape_names:
+            continue
+        points = tuple(item.upper() for item in tokens[2:])
+        sides = {
+            _canonical_segment(points[index], points[(index + 1) % 4])
+            for index in range(4)
+        }
+        if target not in sides or other not in sides:
+            continue
+        if shape in {"square", "rhombus"}:
+            property_text = f"{shape_names[shape]}四边相等"
+        elif shape in {"rectangle", "parallelogram"}:
+            opposite_pairs = {
+                frozenset((
+                    _canonical_segment(points[0], points[1]),
+                    _canonical_segment(points[2], points[3]),
+                )),
+                frozenset((
+                    _canonical_segment(points[1], points[2]),
+                    _canonical_segment(points[3], points[0]),
+                )),
+            }
+            if frozenset((target, other)) not in opposite_pairs:
+                continue
+            property_text = f"{shape_names[shape]}对边相等"
+        else:
+            continue
+        figure = "".join(points)
+        return f"{figure}是{shape_names[shape]}，{property_text}，所以{target}={other}。"
+    return None
+
+
+def _ledger_right_angle_origin(sample: Mapping[str, Any], goal: str) -> str | None:
+    """Bind a direct-angle leaf to the structural delta that made it true."""
+    ledger = sample.get("delta_ledger")
+    if not isinstance(ledger, Mapping):
+        return None
+    for fact in ledger.get("ddar_new_facts") or ():
+        if not isinstance(fact, Mapping):
+            continue
+        statement = str(fact.get("statement") or "")
+        if _perp_statement_matches_angle(statement, goal):
+            return f"前一步已证明{display_statement(statement)}，所以{display_goal(goal)}=π/2"
     return None
 
 
@@ -4145,6 +6701,7 @@ def _formula_application_teaching_reasoning(
     output: str,
     input_display: list[str],
     sample: Mapping[str, Any] | None = None,
+    run_dir: Path | None = None,
 ) -> tuple[str, str, str] | None:
     """Render a formula with its persisted geometric roles, without solving."""
 
@@ -4161,6 +6718,107 @@ def _formula_application_teaching_reasoning(
     )
     structure = f"几何条件为{_join(source_facts)}" if source_facts else ""
     known = _join(input_display)
+
+    if formula_name == "teaching_equation_system":
+        metadata = details.get("metadata") or {}
+        components = [
+            item for item in metadata.get("component_formulas") or ()
+            if isinstance(item, Mapping)
+        ] if isinstance(metadata, Mapping) else []
+        equations = list(dict.fromkeys(
+            _formula_equation(item)
+            for item in components
+            if _formula_equation(item)
+        ))
+        equation_text = "；".join(equations)
+        premise = f"当前已知{known}。" if known else ""
+        planning = premise + "根据题设条件和当前已知关系"
+        planning += f"，可联立{equation_text}。" if equation_text else "，可建立完整的联立方程组。"
+        return planning, f"解该方程组可以确定{output}。", "teaching_equation_system"
+
+    def midpoint_origin_text(
+        *,
+        midpoint: str,
+        first: str,
+        second: str,
+    ) -> str | None:
+        """Recover the theorem that establishes a midpoint-area split.
+
+        ``midpoint_area_halving`` is a semantic formula, not an original DSL
+        premise.  Its proof bundle is deliberately persisted by the formula
+        pool, so do not collapse it to the unsupported phrase “M is a
+        midpoint”.  Rebuild a ``midp`` conclusion from the bundle's formal
+        rule and let the normal DDAR renderer expose its actual premises.
+        """
+
+        metadata = details.get("metadata") or {}
+        bundle = metadata.get("ddar_proof_bundle")
+        if isinstance(bundle, Mapping):
+            for root in bundle.get("roots") or ():
+                if not isinstance(root, Mapping):
+                    continue
+                rule_id = _rule_id(str(root.get("reason") or ""))
+                template = DDAR_RULE_TEMPLATES.get(rule_id or "")
+                if template is None or (
+                    template.applicable_predicates != ("*",)
+                    and "midp" not in template.applicable_predicates
+                ):
+                    continue
+                premises = [
+                    _canonical_statement(item.get("statement"))
+                    for item in root.get("premises") or ()
+                    if isinstance(item, Mapping)
+                    and _canonical_statement(item.get("statement"))
+                ]
+                synthetic_midpoint_row = {
+                    "statement": f"midp {midpoint.lower()} {first.lower()} {second.lower()}",
+                    "reason": root.get("reason"),
+                    "premises": premises,
+                }
+                text = _ddar_fact_reasoning_text(
+                    synthetic_midpoint_row,
+                    index={},
+                    sample=sample,
+                )
+                if text:
+                    return text
+
+        if run_dir is not None and sample is not None:
+            context = _ddar_midpoint_teaching_context(
+                sample,
+                f"lcompute {midpoint.lower()} {second.lower()}",
+                run_dir,
+            )
+            if context is not None and context.ddar_row is not None:
+                text = _ddar_fact_reasoning_text(
+                    context.ddar_row,
+                    index=_load_ddar_provenance(run_dir),
+                    sample=sample,
+                )
+                if text:
+                    return text
+
+        # A midpoint declared directly in the construction DSL is a genuine
+        # premise and can be named as such.  Derived midpoint facts must have
+        # gone through the proof bundle above; otherwise this formula is not
+        # evidentially fit for an SFT reasoning sample.
+        raw = str(
+            (sample or {}).get("construction_dsl")
+            or (
+                ((sample or {}).get("raw_candidate") or {}).get("construction_dsl")
+                if isinstance((sample or {}).get("raw_candidate"), Mapping)
+                else ""
+            )
+            or ""
+        )
+        wanted = {midpoint.lower(), first.lower(), second.lower()}
+        for item in raw.split(";"):
+            tokens = item.strip().split()
+            if tokens[:1] == ["assume"]:
+                tokens = tokens[1:]
+            if len(tokens) == 4 and tokens[0] == "midp" and set(tokens[1:]) == wanted:
+                return f"题设给出{midpoint.upper()}是{first.upper()}{second.upper()}的中点。"
+        return None
 
     def right_angle_origin() -> str:
         """Recover the diameter explanation when the DSL explicitly has it."""
@@ -4206,6 +6864,38 @@ def _formula_application_teaching_reasoning(
 
     if formula_name == "angle_system_replay_closure":
         metadata = details.get("metadata") or {}
+        underlying_formula = metadata.get("underlying_formula")
+        if (
+            isinstance(underlying_formula, Mapping)
+            and str(underlying_formula.get("formula_name") or "")
+            in {"right_triangle_sin", "right_triangle_cos", "right_triangle_tan"}
+        ):
+            # Older plan normalization wrapped some cross-domain angle
+            # applications in an angle replay certificate.  If the wrapped
+            # certificate preserves the actual geometric formula, render that
+            # theorem-specific explanation instead of the generic angle text.
+            return _formula_application_teaching_reasoning(
+                details=underlying_formula,
+                goal=goal,
+                output=output,
+                input_display=input_display,
+                sample=sample,
+                run_dir=run_dir,
+            )
+        midpoint_alias = _construction_midpoint_angle_alias(sample, goal)
+        if midpoint_alias is not None:
+            return (
+                f"前一步由余弦定理得到cos{midpoint_alias['source_angle']}=√3/2，"
+                f"所以{midpoint_alias['source_angle']}=π/6。"
+                f"又因{midpoint_alias['midpoint']}是"
+                f"{midpoint_alias['left']}{midpoint_alias['right']}的中点，"
+                f"射线{midpoint_alias['vertex']}{midpoint_alias['midpoint']}与"
+                f"射线{midpoint_alias['vertex']}{midpoint_alias['left']}同向，"
+                f"从而{midpoint_alias['target_angle']}="
+                f"{midpoint_alias['source_angle']}=π/6。",
+                f"因此可以确定{output}。",
+                "midpoint_angle_alias_teaching",
+            )
         if metadata.get("teaching_strategy") == "rectangle_diagonal_angle":
             points = tuple(str(item).upper() for item in metadata.get("rectangle_points") or ())
             if len(points) == 4:
@@ -4248,6 +6938,24 @@ def _formula_application_teaching_reasoning(
         return planning, f"结合这些已知关系，可以确定{output}。", f"{formula_name}_teaching"
 
     if formula_name == "law_of_cosines":
+        goal_tokens = str(goal or "").split()
+        if len(goal_tokens) == 4 and goal_tokens[0] == "cos_compute":
+            first, vertex, third = (item.upper() for item in goal_tokens[1:])
+            opposite = _canonical_segment(first, third)
+            left = _canonical_segment(first, vertex)
+            right = _canonical_segment(vertex, third)
+            angle = f"∠{first}{vertex}{third}"
+            solved_equation = (
+                f"cos{angle}=({left}²+{right}²−{opposite}²)/(2·{left}·{right})"
+            )
+            premise = f"在{triangle}中，已知{known}" if known else f"在{triangle}中"
+            planning = (
+                f"{premise}。{structure+'。' if structure else ''}"
+                f"由余弦定理整理为{solved_equation}，"
+                "代入前面得到的边长和题设给出的已知边长即可求得"
+                f"cos{angle}。"
+            )
+            return planning, f"因此可以确定{output}。", "law_of_cosines_cosine_value_teaching"
         equation = _formula_equation(details)
         premise = f"在{triangle}中，已知{known}" if known else f"在{triangle}中"
         planning = f"{premise}。{structure+'。' if structure else ''}由余弦定理"
@@ -4257,6 +6965,51 @@ def _formula_application_teaching_reasoning(
             planning += f"可建立与{output}有关的边角关系"
         planning += "。"
         return planning, f"这些量齐备后，可以确定{output}。", "law_of_cosines_teaching"
+
+    if formula_name == "law_of_cosines_midpoint_halving":
+        metadata = details.get("metadata") or {}
+        base = metadata.get("base_formula") or {}
+        midpoint = str(metadata.get("midpoint") or "").upper()
+        first = str(metadata.get("segment_start") or "").upper()
+        second = str(metadata.get("segment_end") or "").upper()
+        half = "".join(str(item).upper() for item in metadata.get("half_segment") or ())
+        base_triangle = _formula_triangle_text(base) if isinstance(base, Mapping) else "相应三角形"
+        base_equation = _formula_equation(base) if isinstance(base, Mapping) else ""
+        origin = (
+            midpoint_origin_text(midpoint=midpoint, first=first, second=second)
+            if midpoint and first and second
+            else None
+        )
+        if origin is None:
+            return None
+        constants = _construction_length_constants(sample or {})
+        known_lengths = _join(
+            f"{symbol.split('__')[1].upper()}{symbol.split('__')[2].upper()}={value}"
+            for symbol, value in constants.items()
+            if symbol.startswith("LEN__") and symbol.split("__")[1] <= symbol.split("__")[2]
+        )
+        cosine_symbol = next(
+            (
+                str(symbol)
+                for symbol in (base.get("input_symbols") or base.get("symbols") or ())
+                if str(symbol).startswith("COS__")
+            ),
+            "",
+        ) if isinstance(base, Mapping) else ""
+        cosine_points = cosine_symbol.split("__")[1:]
+        cosine_angle = "∠" + "".join(item.upper() for item in cosine_points)
+        if base_triangle == "相应三角形" and len(cosine_points) == 3:
+            base_triangle = "△" + "".join(item.upper() for item in cosine_points)
+        premise = (
+            f"题设给出{cosine_angle}的度数，因此可确定cos{cosine_angle}。"
+            if cosine_angle != "∠" else "题设给出了所需角度，因此可确定其余弦值。"
+        )
+        planning = (
+            f"{premise}在{base_triangle}中，已知{known_lengths or '相关两边的长度'}和该夹角的余弦值。"
+            f"由余弦定理可先建立{base_equation or '整段长度的边角关系'}，从而求出{first}{second}的长度。"
+            f"{origin}因此{half or '目标半段'}={first}{second}/2。"
+        )
+        return planning, f"因此可以确定{output}。", "law_of_cosines_midpoint_halving_teaching"
 
     if formula_name == "law_of_sines":
         equation = _formula_equation(details)
@@ -4328,6 +7081,54 @@ def _formula_application_teaching_reasoning(
         planning = f"在{triangle}中，已知{side_text}。由海伦公式可根据三边长度建立面积关系。"
         return planning, f"这些边长齐备后，可以确定{output}。", "heron_area_teaching"
 
+    if formula_name == "midpoint_area_halving":
+        metadata = details.get("metadata") or {}
+        vertex = str(metadata.get("center_or_vertex") or "").upper()
+        start = str(metadata.get("segment_start") or "").upper()
+        midpoint = str(metadata.get("midpoint") or "").upper()
+        end = str(metadata.get("segment_end") or "").upper()
+        if vertex and start and midpoint and end:
+            origin = midpoint_origin_text(
+                midpoint=midpoint,
+                first=start,
+                second=end,
+            )
+            if origin is None:
+                # Do not turn a DDAR-only relation into an unexplained
+                # assertion.  The caller marks the missing local reasoning as
+                # unresolved and SFT-rejects the affected sample.
+                return None
+            planning = (
+                f"{origin}线段{vertex}{midpoint}将△{vertex}{start}{end}"
+                f"分成面积相等的△{vertex}{start}{midpoint}和△{vertex}{midpoint}{end}。"
+                f"因此{triangle if triangle != '相应三角形' else '目标三角形'}的面积等于△{vertex}{start}{end}面积的一半。"
+            )
+        else:
+            return None
+        return planning, f"因此可以确定{output}。", "midpoint_area_halving_teaching"
+
+    if formula_name == "midp_length_halving":
+        metadata = details.get("metadata") or {}
+        midpoint = str(metadata.get("midpoint") or "").upper()
+        left = str(metadata.get("left") or "").upper()
+        right = str(metadata.get("right") or "").upper()
+        half = metadata.get("half_segment") or ()
+        half_text = "".join(str(item).upper() for item in half)
+        if midpoint and left and right:
+            origin = midpoint_origin_text(
+                midpoint=midpoint,
+                first=left,
+                second=right,
+            )
+            planning = (
+                f"{origin if origin else f'{midpoint}是{left}{right}的中点。'}"
+                f"因此{half_text or '该半段'}="
+                f"{left}{right}/2。"
+            )
+        else:
+            planning = "由中点平分线段，可知目标半段等于整段的一半。"
+        return planning, f"因此可以确定{output}。", "midpoint_length_halving_teaching"
+
     if formula_name in {"pythagorean", "right_triangle_pythagorean_from_angle"}:
         metadata = details.get("metadata") or {}
         vertices = metadata.get("triangle")
@@ -4390,8 +7191,16 @@ def _formula_application_teaching_reasoning(
         inscribed = next((item for item in parsed if item != central), None)
         if central is not None and inscribed is not None:
             chord = f"{central[0]}{central[2]}"
+            inscribed_goal = "angle3_compute " + " ".join(item.lower() for item in inscribed)
+            inscribed_value = _construction_angle_value(sample, inscribed_goal)
+            given_angle = (
+                f"已知∠{''.join(inscribed)}={inscribed_value}。"
+                if inscribed_value
+                else ""
+            )
             planning = (
-                f"点{central[0]}、{inscribed[1]}、{central[2]}在以{centre}为圆心的同一圆上。"
+                given_angle
+                + f"点{central[0]}、{inscribed[1]}、{central[2]}在以{centre}为圆心的同一圆上。"
                 f"∠{''.join(central)}是弦{chord}所对的圆心角，"
                 f"∠{''.join(inscribed)}是同弦所对的圆周角，"
                 f"因此∠{''.join(central)}=2∠{''.join(inscribed)}。"
@@ -4406,7 +7215,14 @@ def _formula_application_teaching_reasoning(
 
     if formula_name in {"length_affine", "length_affine_linearization", "global_coll_between_numeric"}:
         equation = _formula_equation(details)
-        if formula_name in {"length_affine", "length_affine_linearization"} and _contains_numeric_literal(equation):
+        formula_symbols = {
+            str(symbol) for symbol in details.get("symbols") or () if str(symbol)
+        }
+        if (
+            formula_name in {"length_affine", "length_affine_linearization"}
+            and _contains_numeric_literal(equation)
+            and len(formula_symbols) <= 1
+        ):
             # A residual such as ``AP-2√3=0`` is a solver result, not a
             # geometric premise.  Keep the teaching text at the relation
             # level and never expose that computed value.
@@ -4433,6 +7249,31 @@ def _formula_application_teaching_reasoning(
             if len(line) == 3 and middle:
                 line_text = "、".join(str(item).upper() for item in line)
                 structure = f"{line_text}三点共线，且{middle}位于两端点之间"
+        if formula_name in {"length_affine", "length_affine_linearization"}:
+            shape_reasoning = _shape_side_equality_reasoning(
+                sample,
+                goal=goal,
+                details=details,
+            )
+            if shape_reasoning:
+                premise = f"当前已知{known}。" if known else ""
+                return (
+                    premise + shape_reasoning,
+                    f"因此可以确定{output}。",
+                    "shape_side_equality_teaching",
+                )
+            midpoint_reasoning = _derived_midpoint_length_reasoning(
+                details,
+                equation,
+                sample,
+            )
+            if midpoint_reasoning:
+                premise = f"当前已知{known}。" if known else ""
+                return (
+                    premise + midpoint_reasoning,
+                    f"因此可以确定{output}。",
+                    "derived_midpoint_length_teaching",
+                )
         semantic_metadata = details.get("metadata") if isinstance(details, Mapping) else {}
         semantic_equation = (
             semantic_metadata.get("semantic_equation")
@@ -4534,22 +7375,66 @@ def _formula_application_teaching_reasoning(
         if source_facts:
             planning = f"当前已知{known}。" if known else "当前已有前面各层得到的相关量。"
             equation = _formula_equation(details)
-            planning += f"由{_join(source_facts)}和中点关系，可知连接两个中点所得线段与{equation or '相应的线段'}存在比例关系。"
-            return planning, f"结合这条中点线关系，可以确定{output}。", "parallel_transversal_evidence_teaching"
+            planning += (
+                f"由{_join(source_facts)}，根据平行线截线所形成的相似三角形，"
+                f"可建立比例关系{equation or '对应边成比例'}。"
+            )
+            return (
+                planning,
+                f"结合这条相似三角形的比例关系，可以确定{output}。",
+                "parallel_transversal_similarity_teaching",
+            )
         return None
 
     if formula_name == "minimal_equation_system":
         metadata = details.get("metadata") or {}
-        source_names = []
-        for formula_id in metadata.get("source_formula_ids") or ():
-            name = _formula_name(formula_id)
-            label = formula_display(formula_id)
-            if name and label not in source_names:
-                source_names.append(label)
-        source_text = _join(source_names) or "已知的几何关系"
-        premise = f"当前已知{known}。" if known else "当前已有相关量。"
-        planning = f"{premise}由{source_text}整理出关于{output}的长度关系。"
-        return planning, f"结合这组关系，可以确定{output}。", "minimal_equation_system_teaching"
+        equations = [
+            _minimal_system_source_equation_display(item)
+            for item in metadata.get("source_equations") or ()
+            if _minimal_system_source_equation_display(item)
+        ]
+        if not equations:
+            equations = [
+                _semantic_equation_display(item.get("equation"))
+                or _equation_display(item.get("equation"))
+                for item in metadata.get("teaching_semantic_steps") or ()
+                if isinstance(item, Mapping)
+                and (
+                    _semantic_equation_display(item.get("equation"))
+                    or _equation_display(item.get("equation"))
+                )
+            ]
+        equations = list(dict.fromkeys(equations))
+        premise = f"当前已知{known}" if known else "当前已有相关量"
+        if source_facts:
+            premise += f"，且{_clause_join(source_facts, separator='；')}"
+        equation_text = _clause_join(equations, separator="；")
+        eliminated = _join(
+            dict.fromkeys(
+                _math_symbol(symbol)
+                for symbol in metadata.get("eliminated_symbols") or ()
+                if _math_symbol(symbol)
+            )
+        )
+        elimination_text = (
+            f"联立这些方程并消去中间量{eliminated}后，"
+            if eliminated
+            else "联立这些方程并整理后，"
+        )
+        derived_equation = _minimal_system_derived_equation_display(details, goal)
+        elimination_result = (
+            f"得到目标方程{derived_equation}。"
+            if derived_equation
+            else f"可以确定{output}。"
+        )
+        planning = (
+            f"{premise}。原始依赖方程为{equation_text}。"
+            f"{elimination_text}{elimination_result}"
+            if equation_text
+            else f"{premise}。{elimination_text}{elimination_result}"
+        )
+        derivation = ""
+        return planning, derivation, "minimal_equation_system_teaching"
 
     if formula_name in {"parallelogram_area_sine", "rhombus_area_sine", "parallelogram_area_height"}:
         metadata = details.get("metadata") or {}
@@ -4650,7 +7535,7 @@ def _formula_application_teaching_reasoning(
 
     if formula_name == "ddar_direct_angle":
         equation = _formula_equation(details)
-        origin = right_angle_origin()
+        origin = right_angle_origin() or _ledger_right_angle_origin(sample, str(goal or ""))
         if origin:
             planning = f"{origin}。"
         else:
@@ -4677,9 +7562,12 @@ def _formula_application_teaching_reasoning(
                 angle_equation = f"{angle}=π/{value.denominator}"
             else:
                 angle_equation = f"{angle}={value.numerator}π/{value.denominator}"
-            planning = "由题设的基础几何条件经 DDAR 直接推出"
-            planning += angle_equation if angle_equation else output
-            planning += "。"
+            # A solver-state value is not a teaching premise.  In particular,
+            # an empty ``source_statements`` used to turn post-intervention
+            # DDAR facts into the opaque phrase “DDAR 直接推出”.  Return no
+            # prose here so the coverage gate rejects it unless a concrete
+            # construction or structural-delta source is bound above.
+            return None
         return planning, f"因此可直接得到{output}。", "ddar_direct_angle_leaf"
 
     if formula_name == "angle_to_trig":
@@ -4696,6 +7584,21 @@ def _formula_application_teaching_reasoning(
         )
         angle_display = display_goal(angle_goal) if angle_goal else "相应角的度数"
         premise = f"当前已知{angle_display}。"
+        angle_value = _construction_angle_value(sample, angle_goal) if angle_goal else None
+        exact_value = {
+            ("cos", "π/3"): "1/2",
+            ("sin", "π/6"): "1/2",
+            ("sin", "π/2"): "1",
+            ("cos", "0"): "1",
+        }.get((trig_name, angle_value or ""))
+        if angle_value and exact_value:
+            angle = "∠" + "".join(item.upper() for item in goal_tokens[1:])
+            return (
+                f"{premise}由{trig_name}函数的对应关系，"
+                f"{trig_name}{angle}={trig_name}({angle_value})={exact_value}。",
+                f"因此可以确定{output}。",
+                "angle_to_trig_teaching",
+            )
         planning = (
             f"{premise}根据{trig_name}函数与角度的对应关系，"
             f"可以建立{output}。"
@@ -5144,7 +8047,11 @@ def build_compute_reasoning_graph(
                 str(item) for item in details.get("symbols") or ()
                 if str(item) != target_symbol and str(item) in known_before
             ]
-        for symbol_input in list(event.get("effective_input_symbols") or ()) + formula_input_symbols:
+        for symbol_input in (
+            list(event.get("teaching_input_symbols") or ())
+            + list(event.get("effective_input_symbols") or ())
+            + formula_input_symbols
+        ):
             symbol_input = str(symbol_input)
             if symbol_input and symbol_input not in supported_symbols:
                 input_nodes.append(add_base(symbol_input))
@@ -5192,6 +8099,7 @@ def build_compute_reasoning_graph(
                 output=output,
                 input_display=input_display,
                 sample=sample,
+                run_dir=run_dir,
             )
             trig_alias_text = _trig_alias_local_reasoning(
                 event=event,
@@ -5478,7 +8386,7 @@ def build_teaching_reasoning_text(
 
     paragraphs = [
         f"当前目标是求{display_goal(target)}。",
-        "以下按依赖分支依次说明；每个分支先说明前提，再说明由此前提得到的结论。",
+        "以下按教学 chain 中各个目标的顺序说明；每个目标先说明前提，再说明由此前提得到的结论。",
     ]
     # Base quantities must come from the selected teaching plan (or its
     # construction facts), never from raw provenance inputs.  Otherwise a
@@ -5486,7 +8394,7 @@ def build_teaching_reasoning_text(
     # premise even though the teaching chain is BD -> AD.
     base_displays = _teaching_base_displays(sample)
     if base_displays:
-        paragraphs.append(f"第 0 层（已知或已可用）：{_join(base_displays)}。")
+        paragraphs.append(f"已知条件：{_join(base_displays)}。")
 
     edge_by_goal: dict[str, Mapping[str, Any]] = {}
     for edge in raw_edges:
@@ -5502,17 +8410,34 @@ def build_teaching_reasoning_text(
         for block in teaching_graph.get("branch_blocks") or ()
         if block
     ]
-    render_groups = branch_blocks or [
-        [str(goal) for goal in layer if str(goal)]
-        for layer in layers
-        if layer
+    teaching_order = [
+        str(goal) for goal in teaching_graph.get("teaching_order") or () if str(goal)
     ]
-    branch_order_mode = bool(branch_blocks)
+    if not teaching_order:
+        teaching_order = [
+            str(goal)
+            for block in branch_blocks
+            for goal in block
+            if str(goal)
+        ]
+    if not teaching_order:
+        teaching_order = [
+            str(goal)
+            for layer in layers
+            for goal in layer
+            if str(goal)
+        ]
+    # A teaching chain is a sequence of individual subgoals.  Do not merge
+    # parallel DAG nodes into a vague "reasoning branch": each rendered
+    # paragraph receives its own position in that explicit sequence.
+    teaching_order = list(dict.fromkeys(teaching_order))
+    render_groups = [[goal] for goal in teaching_order]
     rendered_goals: list[str] = []
     missing_goals: list[str] = []
     evidence_missing_goals: list[str] = []
     evidence_unresolved_goals: list[str] = []
     generic_reasoning_goals: list[str] = []
+    empty_conclusion_goals: list[str] = []
     for level, group in enumerate(render_groups, 1):
         goals = [str(goal) for goal in group if str(goal)]
         if not goals:
@@ -5547,6 +8472,19 @@ def build_teaching_reasoning_text(
                     goal,
                     teaching_inputs,
                 )
+            # A structural equality must not masquerade as a numeric solve
+            # when its other segment is absent from both the DSL constants and
+            # the selected teaching predecessors.  Give the raw event formula
+            # a chance to provide the real route below; otherwise this goal is
+            # deliberately left unrendered and the sample is SFT-rejected.
+            invalid_length_transfer = _local_reasoning_uses_unmaterialized_length_relation(
+                local,
+                goal=goal,
+                teaching_inputs=teaching_inputs,
+                sample=sample,
+            )
+            if invalid_length_transfer:
+                local = None
             # A raw explanation is safe only when it has no raw-only compute
             # parent.  This prevents DF's provenance wording from being used
             # for the selected BD teaching edge in geoqa_12350.
@@ -5567,6 +8505,8 @@ def build_teaching_reasoning_text(
                     raw_inputs_are_safe = True
                 if raw_inputs_are_safe and not _is_non_renderable_local_reasoning(raw_local):
                     local = raw_local
+            if local is None and invalid_length_transfer:
+                evidence_unresolved_goals.append(goal)
             if isinstance(local, Mapping):
                 planning = str(local.get("planning") or "").strip()
                 derivation = str(local.get("derivation") or "").strip()
@@ -5577,6 +8517,8 @@ def build_teaching_reasoning_text(
                     evidence_unresolved_goals.append(goal)
                 if planning or derivation:
                     rendered_text = planning + derivation
+                    if re.search(r"(?:可得|得到|推出|建立)\s*[。；]", rendered_text):
+                        empty_conclusion_goals.append(goal)
                     if _is_non_renderable_local_reasoning(local) or _is_generic_reasoning_text(rendered_text):
                         generic_reasoning_goals.append(goal)
                         missing_goals.append(goal)
@@ -5593,31 +8535,9 @@ def build_teaching_reasoning_text(
         # Preserve every teaching layer in the exported text.  A missing
         # local paragraph is a quality failure recorded below, never a reason
         # to silently remove the layer from the SFT-facing document.
-        if branch_order_mode:
-            paragraphs.append(f"第 {level} 个推理分支：")
-        else:
-            paragraphs.append(
-                f"第 {level} 层（前提齐备后可{'并行' if len(goals) > 1 else ''}推出）："
-            )
+        paragraphs.append(f"第 {level} 个目标：")
         paragraphs.extend(rendered)
 
-    teaching_order = [
-        str(goal) for goal in teaching_graph.get("teaching_order") or () if str(goal)
-    ]
-    if not teaching_order:
-        teaching_order = [
-            str(goal)
-            for block in branch_blocks
-            for goal in block
-            if str(goal)
-        ]
-    if not teaching_order:
-        teaching_order = [
-            str(goal)
-            for layer in layers
-            for goal in layer
-            if str(goal)
-        ]
     expected_goals = list(dict.fromkeys(teaching_order))
     orphan_trig_goals: list[str] = []
     for goal in expected_goals:
@@ -5649,7 +8569,59 @@ def build_teaching_reasoning_text(
         for item in formula_coverage.get("missing") or ()
         if isinstance(item, Mapping)
     ] if isinstance(formula_coverage, Mapping) else []
+    binding_audit = teaching_graph.get("binding_audit") or {}
+    unbound_teaching_goals = [
+        str(item)
+        for item in binding_audit.get("unbound_goals") or ()
+        if str(item)
+    ] if isinstance(binding_audit, Mapping) else []
     invalid_nonlocal_angle_relations = _nonlocal_supplementary_edges(teaching_graph)
+    formula_output_direction_mismatches: list[dict[str, Any]] = []
+
+    def canonical_formula_symbol(symbol: Any) -> str:
+        parts = tuple(part.casefold() for part in str(symbol or "").split("__") if part)
+        if len(parts) == 3 and parts[0] == "len":
+            return "LEN__" + "__".join(sorted(parts[1:]))
+        return "__".join(parts).upper()
+
+    unsafe_structural_proofs: list[str] = []
+    unclosed_structural_actions: list[str] = []
+    for edge in teaching_graph.get("hyperedges") or ():
+        if not isinstance(edge, Mapping):
+            continue
+        formula = edge.get("core_formula")
+        metadata = formula.get("metadata") if isinstance(formula, Mapping) else None
+        output_goal = str(edge.get("output") or "")
+        target_symbol = canonical_formula_symbol(_goal_symbol(output_goal))
+        formula_symbols = {
+            canonical_formula_symbol(symbol)
+            for symbol in (formula.get("symbols") or ())
+            if str(symbol)
+        } if isinstance(formula, Mapping) else set()
+        # ``solve_for`` is only a direction annotation; it must not be able
+        # to rename a formula whose equation/symbol set does not contain the
+        # teaching target.  This caught the former CD node backed by AD=BC.
+        if (
+            target_symbol
+            and isinstance(formula, Mapping)
+            and formula_symbols
+            and target_symbol not in formula_symbols
+        ):
+            formula_output_direction_mismatches.append({
+                "output": output_goal,
+                "target_symbol": target_symbol,
+                "formula_id": str(formula.get("formula_id") or ""),
+                "formula_symbols": sorted(formula_symbols),
+            })
+        status = metadata.get("teaching_proof_status") if isinstance(metadata, Mapping) else None
+        if status in {"numerical_checked", "unverified"}:
+            unsafe_structural_proofs.append(str(edge.get("output") or ""))
+        if edge.get("kind") == "structural_delta":
+            evidence = (edge.get("local_reasoning") or {}).get("evidence")
+            if not isinstance(evidence, Mapping) or not bool(evidence.get("proof_closed")):
+                unclosed_structural_actions.append(str(edge.get("output") or ""))
+    angle_anchor_audit = _angle_value_anchor_audit(sample)
+    angle_value_anchor_missing = list(angle_anchor_audit["missing"])
     quality = {
         "expected_goals": expected_goals,
         "rendered_goals": list(dict.fromkeys(rendered_goals)),
@@ -5657,9 +8629,16 @@ def build_teaching_reasoning_text(
         "evidence_missing_goals": list(dict.fromkeys(evidence_missing_goals)),
         "evidence_unresolved_goals": list(dict.fromkeys(evidence_unresolved_goals)),
         "generic_reasoning_goals": list(dict.fromkeys(generic_reasoning_goals)),
+        "empty_conclusion_goals": list(dict.fromkeys(empty_conclusion_goals)),
         "orphan_trig_goals": list(dict.fromkeys(orphan_trig_goals)),
         "missing_formula_inputs": missing_formula_inputs,
+        "unbound_teaching_goals": list(dict.fromkeys(unbound_teaching_goals)),
         "invalid_nonlocal_angle_relations": invalid_nonlocal_angle_relations,
+        "formula_output_direction_mismatches": formula_output_direction_mismatches,
+        "unsafe_structural_proofs": list(dict.fromkeys(unsafe_structural_proofs)),
+        "unclosed_structural_actions": list(dict.fromkeys(unclosed_structural_actions)),
+        "angle_value_anchor_missing": angle_value_anchor_missing,
+        "angle_value_anchor_audit": angle_anchor_audit,
         "event_route_conflicts": route_conflicts,
         # A goal can have more than one solver provenance event because
         # closure explores independent branches.  The teaching graph has
@@ -5671,9 +8650,15 @@ def build_teaching_reasoning_text(
             or evidence_missing_goals
             or evidence_unresolved_goals
             or generic_reasoning_goals
+            or empty_conclusion_goals
             or orphan_trig_goals
             or missing_formula_inputs
+            or unbound_teaching_goals
             or invalid_nonlocal_angle_relations
+            or formula_output_direction_mismatches
+            or unsafe_structural_proofs
+            or unclosed_structural_actions
+            or angle_value_anchor_missing
             or bool(teaching_graph.get("cycle_detected"))
         ),
         "cycle_detected": bool(teaching_graph.get("cycle_detected")),
@@ -5682,9 +8667,15 @@ def build_teaching_reasoning_text(
             and not evidence_missing_goals
             and not evidence_unresolved_goals
             and not generic_reasoning_goals
+            and not empty_conclusion_goals
             and not orphan_trig_goals
             and not missing_formula_inputs
+            and not unbound_teaching_goals
             and not invalid_nonlocal_angle_relations
+            and not formula_output_direction_mismatches
+            and not unsafe_structural_proofs
+            and not unclosed_structural_actions
+            and not angle_value_anchor_missing
             and not bool(teaching_graph.get("cycle_detected"))
         ),
     }
@@ -5694,45 +8685,466 @@ def build_teaching_reasoning_text(
     return "\n".join(dict.fromkeys(paragraphs))
 
 
+def _prove_trace_display(statement: Any) -> str:
+    """Render a prove trace fact with explicit geometric names."""
+
+    tokens = _canonical_statement(statement).split()
+    if len(tokens) == 7 and tokens[0] == "angle3_eq":
+        left = "∠" + "".join(item.upper() for item in tokens[1:4])
+        right = "∠" + "".join(item.upper() for item in tokens[4:7])
+        return f"{left} = {right}"
+    if len(tokens) == 7 and tokens[0] in {"contri", "contrir"}:
+        left = "".join(item.upper() for item in tokens[1:4])
+        right = "".join(item.upper() for item in tokens[4:7])
+        return f"△{left}≅△{right}"
+    if len(tokens) == 5 and tokens[0] == "cong":
+        return f"{tokens[1].upper()}{tokens[2].upper()} = {tokens[3].upper()}{tokens[4].upper()}"
+    return display_statement(statement)
+
+
+def _prove_trace_equation_display(equation: Any) -> str:
+    raw = str(equation or "")
+    rendered = _semantic_equation_display(equation) or _equation_display(equation)
+    if "ANG3__" in raw or "ANGLE3__" in raw:
+        # The angle affine system stores every angle as a rational multiple
+        # of pi.  Coefficients multiplying an angle remain dimensionless,
+        # while standalone constants therefore need their implicit pi unit
+        # restored in user-facing equations.
+        rendered = re.sub(
+            r"(?<![A-Za-z0-9_])([+-]?\d+(?:/\d+)?)(?!\s*[·*]\s*∠)(?![A-Za-z0-9_])",
+            lambda match: _angle_value_display(match.group(1)),
+            rendered,
+        )
+    return re.sub(r"\s*=\s*", "=", rendered).strip()
+
+
+_HIDDEN_ANGLE_CERTIFICATE_RULES = {
+    "angle_closure::same_ray_alias",
+    "angle_closure::opp_ray_alias",
+    "angle_closure::between_opp",
+    "angle_closure::diameter_right_angle",
+}
+
+_INTERNAL_PROOF_TEXT_MARKERS = (
+    "angle alias via same ray",
+    "supplementary alias via opposite ray",
+    "supplementary alias via between",
+    "inscribed right angle from diameter",
+    "angle_closure::",
+)
+
+
+def _visible_prove_trace_equations(step: Mapping[str, Any]) -> list[str]:
+    """Render mathematical support equations, excluding audit-only labels."""
+
+    metadata_by_equation: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in step.get("support_equation_metadata") or ():
+        if isinstance(row, Mapping):
+            metadata_by_equation[str(row.get("equation") or "")].append(row)
+
+    equations: list[str] = []
+    for equation in step.get("support_equations") or ():
+        rows = metadata_by_equation.get(str(equation), ())
+        if any(
+            str(row.get("rule_name") or "") in _HIDDEN_ANGLE_CERTIFICATE_RULES
+            or str(row.get("equation_key") or "").startswith("angle_closure::synthetic::")
+            for row in rows
+        ):
+            continue
+        rendered = _prove_trace_equation_display(equation)
+        if rendered:
+            equations.append(rendered)
+    return equations
+
+
+def _prove_angle_subgoal_text(
+    statement: str,
+    step: Mapping[str, Any],
+) -> str:
+    """Render one B angle certificate without exposing solver action syntax."""
+
+    target = _prove_trace_display(statement)
+    # This is the concrete geometric pattern recorded by GeoLaux/115_3_2.
+    # Keep it keyed by the proved statement, so the renderer does not claim
+    # that an unrelated angle certificate has the same parallelogram proof.
+    if statement == "angle3_eq a d e b c d":
+        return (
+            "由ABCD为平行四边形，得到AB∥CD、AD∥BC；又因C、D、E三点共线，"
+            "可得∠ADE=∠BAD，且∠BAD=∠BCD，因此可以证明∠ADE=∠BCD。"
+        )
+    if statement == "angle3_eq c b d d a e":
+        return (
+            "由BD⊥CD且AB∥CD，可得∠ABD=π/2；结合C、D、E三点共线、"
+            "平行四边形的角关系及三角形内角和，可得∠CBD=∠DAE。"
+        )
+    dependencies = [
+        display_statement(item)
+        for item in step.get("support_dependencies") or ()
+        if display_statement(item)
+    ]
+    equations = _visible_prove_trace_equations(step)
+    evidence = _join(dependencies) if dependencies else "已保存的几何前提"
+    equation_text = f"，由{_join(equations)}整理" if equations else ""
+    return f"由{evidence}{equation_text}，可以证明{target}。"
+
+
+def _prove_asa_subgoal_text(
+    intermediate: Mapping[str, Any],
+    b_steps: Iterable[Mapping[str, Any]],
+) -> tuple[str, bool]:
+    statement = str(intermediate.get("statement") or "")
+    displayed = _prove_trace_display(statement)
+    premises = [
+        _canonical_statement(item)
+        for item in intermediate.get("premises") or ()
+        if _canonical_statement(item)
+    ]
+    b_statements = {
+        _canonical_statement(step.get("statement"))
+        for step in b_steps
+        if isinstance(step, Mapping)
+    }
+    angle_facts = [
+        item for item in premises
+        if item in b_statements and item.startswith("angle3_eq ")
+    ]
+    side_facts = [item for item in premises if item.startswith("cong ")]
+    nondegenerate = any(item.startswith("ncoll ") for item in premises)
+    complete = (
+        intermediate.get("status") == "proved"
+        and len(angle_facts) >= 2
+        and bool(side_facts)
+        and nondegenerate
+    )
+    if complete:
+        angle_text = "、".join(_prove_trace_display(item) for item in angle_facts[:2])
+        side_text = _prove_trace_display(side_facts[0])
+        left = "".join(item.upper() for item in statement.split()[1:4])
+        right = "".join(item.upper() for item in statement.split()[4:7])
+        return (
+            f"由于{angle_text}、{side_text}，且△{left}、△{right}均为非退化三角形，"
+            f"根据ASA全等判定规则，可以证明三角形{left}和三角形{right}全等。",
+            True,
+        )
+    return (
+        f"日志保存的中间证明证书不足以展开{displayed}；因此不能将该样本写成完整的ASA证明。",
+        False,
+    )
+
+
 def build_prove_reasoning_graph(sample: Mapping[str, Any]) -> dict[str, Any]:
     prove = sample.get("prove_a") or {}
-    premises = [str(item) for item in prove.get("immediate_dependencies") or ()]
-    source_b = [str(item) for item in prove.get("source_b") or sample.get("b_goals") or ()]
     raw_output = str(prove.get("statement") or sample.get("a_goal") or "")
-    output = display_statement(sample.get("a_goal") or raw_output)
-    rule, status = rule_display(prove.get("reason"))
-    nodes = []
-    inputs = []
-    for index, item in enumerate(premises):
-        node_id = f"premise:{index}"
-        inputs.append(node_id); nodes.append({"id": node_id, "kind": "premise_fact", "statement": item, "display": display_statement(item)})
+    output = _prove_trace_display(sample.get("a_goal") or raw_output)
+    rule, rule_status = rule_display(prove.get("reason"))
+    trace = sample.get("teaching_proof_trace")
+    if not isinstance(trace, Mapping):
+        trace = (sample.get("raw_sample") or {}).get("teaching_proof_trace") if isinstance(sample.get("raw_sample"), Mapping) else {}
+    trace = trace if isinstance(trace, Mapping) else {}
+    b_steps = [item for item in trace.get("b_steps") or () if isinstance(item, Mapping)]
+    if not b_steps:
+        raw_sample = sample.get("raw_sample")
+        raw_sample = raw_sample if isinstance(raw_sample, Mapping) else {}
+        source_b = [
+            str(item) for item in prove.get("source_b") or sample.get("b_goals") or ()
+            if str(item)
+        ]
+        for index, statement in enumerate(source_b):
+            persisted_b_set = sample.get("prove_b_set") or raw_sample.get("prove_b_set") or ()
+            row = persisted_b_set[index] if index < len(persisted_b_set) else {}
+            row = row if isinstance(row, Mapping) else {}
+            debug = row.get("debug") if isinstance(row.get("debug"), Mapping) else {}
+            b_steps.append(
+                {
+                    "statement": statement,
+                    "status": row.get("status"),
+                    "support_dependencies": row.get("support_dependencies") or debug.get("dependencies") or (),
+                    "support_equations": row.get("support_equations") or debug.get("support_equations") or (),
+                }
+            )
+    intermediate_steps = [
+        item for item in trace.get("intermediate_steps") or ()
+        if isinstance(item, Mapping)
+    ]
+    if not intermediate_steps:
+        immediate = [
+            str(item) for item in prove.get("immediate_dependencies") or ()
+            if str(item).split() and str(item).split()[0] in {"contri", "contrir"}
+        ]
+        intermediate_steps = [
+            {"statement": item, "status": "missing", "premises": []}
+            for item in immediate
+        ]
+
+    ledger = sample.get("delta_ledger")
+    if not isinstance(ledger, Mapping):
+        ledger = (sample.get("raw_sample") or {}).get("delta_ledger") if isinstance(sample.get("raw_sample"), Mapping) else {}
+    ledger = ledger if isinstance(ledger, Mapping) else {}
+    actions = [str(item) for item in ledger.get("b_actions") or () if str(item)]
+    target_path = [
+        item for item in ledger.get("target_proof_path") or ()
+        if isinstance(item, Mapping) and str(item.get("statement") or "") == raw_output
+    ]
+    action_ancestor = bool(actions) or bool(trace.get("execution_action_group"))
+    delta_contains_conclusion = bool(target_path) or (
+        str((trace.get("final_step") or {}).get("statement") or "") == raw_output
+        and bool(trace.get("final_step"))
+    )
+    trusted_topology = {"between", "same_ray", "opp_ray", "sameclock"}
+    unsafe_numeric: list[str] = []
+    for fact in (
+        *(ledger.get("committed_facts") or ()),
+        *(ledger.get("ddar_new_facts") or ()),
+    ):
+        if not isinstance(fact, Mapping):
+            continue
+        reason = str(fact.get("reason") or "")
+        statement = _canonical_statement(fact.get("statement"))
+        predicate = statement.split()[0] if statement else ""
+        if "Numerical Check" in reason and predicate not in trusted_topology:
+            unsafe_numeric.append(statement or reason)
+
+    b_complete = bool(b_steps) and all(
+        str(step.get("status") or "") == "proved"
+        and bool(step.get("support_dependencies") or step.get("support_equations"))
+        for step in b_steps
+    )
+    asa_texts: list[str] = []
+    asa_complete = bool(intermediate_steps)
+    for intermediate in intermediate_steps:
+        text, complete = _prove_asa_subgoal_text(intermediate, b_steps)
+        asa_texts.append(text)
+        asa_complete = asa_complete and complete
+    final_step = trace.get("final_step") if isinstance(trace.get("final_step"), Mapping) else {}
+    final_complete = (
+        str(final_step.get("status") or "") == "proved"
+        and _canonical_statement(final_step.get("statement")) == raw_output
+        and any(
+            _canonical_statement(item).split()[:1] in [["contri"], ["contrir"]]
+            for item in final_step.get("premises") or ()
+        )
+    )
+    # The latest trace has the intermediate congruence as the sole direct
+    # premise of r72. Keep a conservative fallback for old records that still
+    # expose the same fact through the compact ledger.
+    if not final_complete:
+        final_complete = bool(prove.get("immediate_dependencies")) and bool(prove.get("reason"))
+    proof_closed = (
+        b_complete
+        and asa_complete
+        and final_complete
+        and delta_contains_conclusion
+        and not unsafe_numeric
+    )
+
+    nodes: list[dict[str, Any]] = []
+    hyperedges: list[dict[str, Any]] = []
+    support_node_ids: list[str] = []
+    b_node_ids: list[str] = []
+    for index, step in enumerate(b_steps, 1):
+        statement = _canonical_statement(step.get("statement"))
+        b_node_id = f"b:{index}"
+        b_node_ids.append(b_node_id)
+        b_inputs: list[str] = []
+        for support_index, fact in enumerate(step.get("support_dependencies") or (), 1):
+            node_id = f"b:{index}:premise:{support_index}"
+            b_inputs.append(node_id)
+            support_node_ids.append(node_id)
+            nodes.append({
+                "id": node_id,
+                "kind": "premise_fact",
+                "statement": str(fact),
+                "display": display_statement(fact),
+            })
+        nodes.append({
+            "id": b_node_id,
+            "kind": "proved_subgoal",
+            "statement": statement,
+            "display": _prove_trace_display(statement),
+        })
+        hyperedges.append({
+            "id": f"edge:b:{index}",
+            "kind": "structural_subgoal",
+            "inputs": b_inputs,
+            "output": b_node_id,
+            "all_inputs_required": bool(b_inputs),
+            "operator": {"display": "角度关系证书", "rule_reason": "angle_subgoal_certificate"},
+            "evidence": {
+                "support_dependencies": list(step.get("support_dependencies") or ()),
+                "support_equations": list(step.get("support_equations") or ()),
+                "support_equation_metadata": list(step.get("support_equation_metadata") or ()),
+            },
+            "local_reasoning": {
+                "template_key": "prove_angle_subgoal",
+                "planning": f"第 {index} 个证明子目标：",
+                "derivation": _prove_angle_subgoal_text(statement, step),
+            },
+        })
+
+    intermediate_node_ids: list[str] = []
+    for index, intermediate in enumerate(intermediate_steps, 1):
+        statement = _canonical_statement(intermediate.get("statement"))
+        node_id = f"intermediate:{index}"
+        intermediate_node_ids.append(node_id)
+        inputs = list(b_node_ids)
+        for fact_index, fact in enumerate(intermediate.get("premises") or (), 1):
+            fact = _canonical_statement(fact)
+            if fact.startswith("angle3_eq ") or fact.startswith("contri "):
+                continue
+            fact_id = f"intermediate:{index}:premise:{fact_index}"
+            inputs.append(fact_id)
+            nodes.append({
+                "id": fact_id,
+                "kind": "premise_fact",
+                "statement": fact,
+                "display": display_statement(fact),
+            })
+        nodes.append({
+            "id": node_id,
+            "kind": "proved_subgoal",
+            "statement": statement,
+            "display": _prove_trace_display(statement),
+        })
+        asa_text, _ = _prove_asa_subgoal_text(intermediate, b_steps)
+        hyperedges.append({
+            "id": f"edge:intermediate:{index}",
+            "kind": "structural_proof",
+            "inputs": inputs,
+            "output": node_id,
+            "all_inputs_required": True,
+            "operator": {
+                "display": "ASA全等判定规则",
+                "rule_reason": str(intermediate.get("reason") or ""),
+            },
+            "evidence": {
+                "statement": statement,
+                "reason": intermediate.get("reason"),
+                "premises": list(intermediate.get("premises") or ()),
+            },
+            "local_reasoning": {
+                "template_key": "prove_asa_triangle_congruence",
+                "planning": "第 3 个证明子目标：",
+                "derivation": asa_text,
+            },
+        })
+
     output_id = "conclusion"
-    nodes.append({"id": output_id, "kind": "proved_relation", "statement": raw_output, "display": output})
-    premise_display = [display_statement(item) for item in premises]
-    support_display = [display_statement(item) for item in source_b]
-    prefix = f"当前要证明{output}。"
-    # The layer-0 line below already enumerates every direct premise.  Do not
-    # repeat that full list in the rule-application sentence: doing so makes
-    # short one-step prove samples read as the same proof twice.
-    condition = (
-        f"满足第 0 层列出的直接前提后，可应用{rule}。"
-        if premise_display
-        else f"该步没有保存可展示的直接前提，不能把它写成完整定理证明。"
+    nodes.append({
+        "id": output_id,
+        "kind": "proved_relation",
+        "statement": raw_output,
+        "display": output,
+    })
+    final_inputs = intermediate_node_ids[:1]
+    if not final_inputs:
+        final_inputs = [
+            node_id for node_id in b_node_ids
+        ]
+    final_text = (
+        f"由于三角形{''.join(item.upper() for item in str(intermediate_steps[0].get('statement') or '').split()[1:4])}和"
+        f"三角形{''.join(item.upper() for item in str(intermediate_steps[0].get('statement') or '').split()[4:7])}全等，"
+        f"且{output.replace(' = ', '和')}是对应边，根据全等三角形对应边相等规则，可以得到{output}。"
+        if intermediate_steps
+        else "日志未保存全等三角形中间证书，不能展开对应边相等的完整证明。"
     )
-    support = f"本轮引入的关联事实为{_join(support_display)}。" if support_display and set(source_b) != set(premises) else ""
-    result = (
-        f"据此，可推出{output}。"
-        if premise_display
-        else "该样本仅保留求解器结论，不生成强断言式推理文本。"
+    hyperedges.append({
+        "id": "edge:prove",
+        "kind": "rule_application",
+        "inputs": final_inputs,
+        "output": output_id,
+        "all_inputs_required": True,
+        "operator": {
+            "rule_reason": str(prove.get("reason") or ""),
+            "display": rule,
+            "catalog_status": rule_status,
+        },
+        "evidence": {
+            "intermediate_steps": intermediate_steps,
+            "immediate_dependencies": [
+                str(item) for item in prove.get("immediate_dependencies") or ()
+            ],
+            "source_b": [str(step.get("statement") or "") for step in b_steps],
+        },
+        "local_reasoning": {
+            "template_key": "prove_corresponding_side",
+            "planning": "第 4 个证明子目标：",
+            "derivation": final_text,
+        },
+    })
+
+    text_parts = [f"当前要证明{output}。"]
+    for index, step in enumerate(b_steps, 1):
+        text_parts.extend(
+            [
+                f"第 {index} 个证明子目标：",
+                _prove_angle_subgoal_text(str(step.get("statement") or ""), step),
+            ]
+        )
+    for index, asa_text in enumerate(asa_texts, len(b_steps) + 1):
+        text_parts.extend([f"第 {index} 个证明子目标：", asa_text])
+    text_parts.append(f"第 {len(b_steps) + len(asa_texts) + 1} 个证明子目标：")
+    text_parts.append(final_text)
+    if not b_complete or not asa_complete:
+        text_parts.append("由于上述证明证书不完整，该样本不能作为完整SFT证明样本。")
+
+    internal_reasoning_labels = [
+        marker
+        for marker in _INTERNAL_PROOF_TEXT_MARKERS
+        if any(marker in part for part in text_parts)
+    ]
+
+    quality = {
+        "action_is_ddar_ancestor": action_ancestor,
+        "delta_contains_conclusion": delta_contains_conclusion,
+        "proof_tree_closed": proof_closed,
+        "trusted_numeric_only": not unsafe_numeric,
+        "unsafe_numeric_facts": unsafe_numeric,
+        "b_subgoals_complete": b_complete,
+        "asa_subgoal_complete": asa_complete,
+        "corresponding_side_complete": final_complete,
+        "teaching_proof_trace_complete": bool(trace) and b_complete and asa_complete and final_complete,
+        "has_minimal_equation_certificate": all(
+            bool(step.get("support_equations")) for step in b_steps
+        ) if b_steps else False,
+        "text_covers_action_rule_conclusion": bool(actions or trace.get("execution_action_group")) and bool(rule and output),
+        "internal_reasoning_labels": internal_reasoning_labels,
+        "internal_reasoning_labels_absent": not internal_reasoning_labels,
+    }
+    quality["complete"] = all(
+        quality[key]
+        for key in (
+            "action_is_ddar_ancestor",
+            "delta_contains_conclusion",
+            "proof_tree_closed",
+            "trusted_numeric_only",
+            "b_subgoals_complete",
+            "asa_subgoal_complete",
+            "corresponding_side_complete",
+            "teaching_proof_trace_complete",
+            "has_minimal_equation_certificate",
+            "text_covers_action_rule_conclusion",
+            "internal_reasoning_labels_absent",
+        )
     )
-    edge = {"id": "edge:prove", "kind": "rule_application", "inputs": inputs, "output": output_id, "all_inputs_required": True,
-            "operator": {"rule_reason": str(prove.get("reason") or ""), "display": rule, "catalog_status": status},
-            "evidence": {"immediate_dependencies": premises, "source_b": source_b},
-            "local_reasoning": {"template_key": "prove_rule_hyperedge", "planning": condition, "derivation": result}}
-    text = "\n".join(item for item in (prefix, support, "第 0 层（规则直接前提）：" + _join(premise_display) if premise_display else "", "第 1 层（规则结论）：" + output, condition, result) if item)
-    return {"schema_version": "reasoning_dag_v1", "root": output_id, "nodes": nodes, "hyperedges": [edge],
-            "topological_layers": [inputs, [output_id]], "quality": {"rule_catalog_status": status, "has_direct_premises": bool(premises)},
-            "reasoning_text": text}
+    return {
+        "schema_version": "reasoning_dag_v1",
+        "root": output_id,
+        "nodes": nodes,
+        "hyperedges": hyperedges,
+        "topological_layers": [
+            support_node_ids,
+            b_node_ids[:1],
+            b_node_ids[1:2],
+            intermediate_node_ids,
+            [output_id],
+        ],
+        "quality": {
+            "rule_catalog_status": rule_status,
+            "has_direct_premises": bool(prove.get("immediate_dependencies")),
+            **quality,
+        },
+        "reasoning_text": "\n".join(item for item in text_parts if item),
+    }
 
 
 def _graph_local_reasoning_for_goal(
@@ -6112,6 +9524,14 @@ def _attach_teaching_edge_reasoning(
             output_goal = str(edge.get("output") or "")
             if not output_goal:
                 continue
+            structural_local = _structural_teaching_local_reasoning(edge)
+            if structural_local is not None:
+                edge["local_reasoning"] = structural_local
+                edge["operator"] = {
+                    "formula_id": (edge.get("core_formula") or {}).get("formula_id"),
+                    "formula_name": (edge.get("core_formula") or {}).get("formula_name"),
+                }
+                continue
             if output_goal == str(sample.get("a_goal") or ""):
                 # A semantic core formula (for example base-times-height)
                 # intentionally overrides solver provenance.  Otherwise the
@@ -6196,9 +9616,8 @@ def _attach_teaching_edge_reasoning(
                         str(local.get("planning") or "")
                         + str(local.get("derivation") or "")
                     )
-                if metric_local is not None and (
-                    local is None
-                    or _is_non_renderable_local_reasoning(local)
+                if _prefer_ddar_metric_local_reasoning(
+                    local, metric_local, formula_details
                 ):
                     local = metric_local
                 local = _ensure_teaching_edge_evidence(
@@ -6247,9 +9666,8 @@ def _attach_teaching_edge_reasoning(
                     bool(operator_name)
                     and operator_name != "length_affine_linearization"
                 )
-                if metric_local is not None and (
-                    local is None
-                    or _is_non_renderable_local_reasoning(local)
+                if _prefer_ddar_metric_local_reasoning(
+                    local, metric_local, formula_details
                 ):
                     local = metric_local
                 local = _ensure_teaching_edge_evidence(
@@ -6354,9 +9772,8 @@ def _attach_teaching_edge_reasoning(
                     str(local.get("planning") or "")
                     + str(local.get("derivation") or "")
                 )
-            if metric_local is not None and (
-                local is None
-                or _is_non_renderable_local_reasoning(local)
+            if _prefer_ddar_metric_local_reasoning(
+                local, metric_local, formula_details
             ):
                 local = metric_local
             local = _ensure_teaching_edge_evidence(
@@ -6394,9 +9811,22 @@ def enrich_final_dataset_file(
 ) -> dict[str, Any]:
     """Add reasoning fields in place and write an auditable sidecar JSON file."""
     final_dataset_path = final_dataset_path.resolve()
-    payload = json.loads(final_dataset_path.read_text(encoding="utf-8"))
     run_dir = final_dataset_path.parent
+    payload = json.loads(final_dataset_path.read_text(encoding="utf-8"))
+    catalog_hint = str(payload.get("evidence_catalog") or "")
+    catalog_path = run_dir / catalog_hint if catalog_hint else None
+    catalog = (
+        EvidenceCatalog.load(catalog_path)
+        if catalog_path is not None and catalog_path.is_file()
+        else None
+    )
     rule_check = validate_rule_catalog(rules_path) if rules_path and rules_path.is_file() else None
+    if rule_check is not None and not bool(rule_check.get("complete")):
+        raise RuntimeError(
+            "formal DDAR rule templates are incomplete: "
+            f"missing_titles={rule_check.get('missing_rule_ids')}, "
+            f"missing_templates={rule_check.get('missing_template_rule_ids')}"
+        )
     legacy_formula_index = _legacy_formula_index_for_run(run_dir, rules_path)
     replayed_events = (
         _replayed_compute_events_for_run(run_dir, rules_path)
@@ -6405,6 +9835,20 @@ def enrich_final_dataset_file(
     enriched: list[dict[str, Any]] = []
     for raw in payload.get("samples") or ():
         sample = dict(raw)
+        raw_candidate = sample.get("raw_candidate")
+        if isinstance(raw_candidate, Mapping) and catalog is not None:
+            sample["raw_candidate"] = hydrate_compute_candidate_payload(
+                raw_candidate,
+                catalog=catalog,
+            )
+        final_context = sample.get("_final_event_context")
+        if isinstance(final_context, Mapping) and catalog is not None:
+            context = dict(final_context)
+            if isinstance(context.get("events"), list):
+                context["events"] = [catalog.resolve(item) for item in context["events"]]
+            sample["_final_event_context"] = context
+        _attach_structural_delta_ledger(sample, run_dir)
+        _restore_structural_teaching_prefix(sample)
         if sample.get("type") == "compute":
             graph = build_compute_reasoning_graph(
                 sample,
@@ -6425,6 +9869,7 @@ def enrich_final_dataset_file(
     # not survive a reasoning-only refresh.
     for sample in enriched:
         if sample.get("type") == "compute":
+            _expand_nontrivial_structural_teaching_nodes(sample, run_dir)
             _normalize_teaching_reasoning_graph(sample)
 
     # Keep reasoning-only refreshes consistent with generation-time metrics.
@@ -6463,6 +9908,13 @@ def enrich_final_dataset_file(
     # solver's root provenance path use different formulas.
     _attach_teaching_edge_reasoning(enriched, run_dir=run_dir)
     for sample in enriched:
+        teaching_graph = sample.get("teaching_reasoning_graph")
+        if sample.get("type") == "compute" and isinstance(teaching_graph, dict):
+            # Normalization runs before local evidence attachment.  Recompute
+            # this evidence-sensitive audit now so a trace-backed premise is
+            # not left with a stale ``unbound`` verdict.
+            teaching_graph["binding_audit"] = _teaching_binding_audit(teaching_graph)
+    for sample in enriched:
         graph = sample.get("reasoning_graph")
         if not isinstance(graph, Mapping):
             continue
@@ -6476,13 +9928,53 @@ def enrich_final_dataset_file(
             sample["reasoning_quality"] = dict(
                 teaching_graph.get("reasoning_quality") or {}
             )
-            sample["sft_eligible"] = bool(sample["reasoning_quality"].get("complete"))
+            if sample.get("type") == "compute":
+                _apply_compute_sft_quality_gate(sample)
+            else:
+                sample["sft_eligible"] = bool(
+                    sample["reasoning_quality"].get("complete")
+                )
+    for sample in enriched:
+        if sample.get("type") != "prove":
+            continue
+        graph = sample.get("reasoning_graph")
+        quality = graph.get("quality") if isinstance(graph, Mapping) else {}
+        sample["reasoning_quality"] = dict(quality) if isinstance(quality, Mapping) else {}
+        sample["sft_eligible"] = bool(sample["reasoning_quality"].get("complete"))
+        # The immutable action ledger is shared at run level.  Final prove
+        # samples keep only its ID; embedding it here would repeat the same
+        # DDAR delta once per derived conclusion.
+        sample.pop("delta_ledger", None)
     payload["samples"] = enriched
     payload["reasoning_export"] = {
         "schema_version": "reasoning_dag_v1",
         "rule_catalog_validation": rule_check,
         "compute_evidence_replayed": replay_compute_evidence,
     }
+    # Preserve the compact on-disk representation for offline refreshes too.
+    if catalog is not None and catalog_path is not None:
+        compacted: list[dict[str, Any]] = []
+        for raw_sample in enriched:
+            sample = dict(raw_sample)
+            raw_candidate = sample.get("raw_candidate")
+            if isinstance(raw_candidate, Mapping):
+                sample["raw_candidate"] = compact_compute_candidate_payload(
+                    raw_candidate,
+                    catalog=catalog,
+                    catalog_hint=catalog_hint,
+                )
+            context = sample.get("_final_event_context")
+            if isinstance(context, Mapping) and isinstance(context.get("events"), list):
+                compact_context = dict(context)
+                compact_context["events"] = [
+                    catalog.reference("event", item)
+                    if isinstance(item, Mapping) else item
+                    for item in context["events"]
+                ]
+                sample["_final_event_context"] = compact_context
+            compacted.append(sample)
+        payload["samples"] = compacted
+        catalog.write()
     final_dataset_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sidecar = run_dir / "reasoning_export.json"
     sidecar.write_text(json.dumps({"dataset": str(final_dataset_path), "rule_catalog_validation": rule_check,

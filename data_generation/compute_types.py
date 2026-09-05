@@ -186,6 +186,12 @@ class ConstantEvent:
     # congruence, etc.) deliberately live in ``structural_proof_bundle`` and
     # are not expanded into compute-chain nodes.
     materialization_input_symbols: tuple[str, ...] = ()
+    # ``teaching_input_symbols`` is the pedagogical dependency boundary.  It
+    # may be wider than the symbols substituted by the final residual: an
+    # affine solver can eliminate an intermediate quantity numerically while
+    # the replayable proof still needs that quantity to be materialized by a
+    # preceding B action.
+    teaching_input_symbols: tuple[str, ...] = ()
     structural_proof_bundle: dict[str, Any] = field(default_factory=dict)
     # When a numeric affine closure is the execution mechanism, this preserves
     # the geometrically meaningful formula instances that supplied its minimal
@@ -216,6 +222,7 @@ class ConstantEvent:
             "known_names_before": list(self.known_names_before),
             "effective_input_symbols": list(self.effective_input_symbols),
             "materialization_input_symbols": list(self.materialization_input_symbols),
+            "teaching_input_symbols": list(self.teaching_input_symbols),
             "structural_proof_bundle": self.structural_proof_bundle,
             "presentation_evidence": list(self.presentation_evidence),
             "linearization_trace": list(self.linearization_trace),
@@ -438,6 +445,10 @@ class ComputeCandidate:
     discovery_debug: dict[str, Any] = field(default_factory=dict)
     parent_id: str | None = None
     action_log: tuple[str, ...] = ()
+    # Distinguishes otherwise identical A/B action sequences that use a
+    # different final geometric certificate (for example Heron versus a
+    # DDAR-derived midpoint area relation).
+    proof_signature: str | None = None
     state_fingerprint_before: str | None = None
     state_fingerprint_after: str | None = None
 
@@ -463,6 +474,9 @@ class ComputeCandidate:
             "route": route,
             "action_log": action_log,
         }
+        proof_signature = kwargs.get("proof_signature")
+        if proof_signature:
+            stable_payload["proof_signature"] = str(proof_signature)
         stable_id = hashlib.sha256(
             json.dumps(stable_payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
         ).hexdigest()[:16]

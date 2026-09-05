@@ -297,12 +297,34 @@ class AffineEquationSystem:
             solutions = sp.solve(support_equations, lambda_symbols, dict=True)
         except Exception:
             return tuple()
+        # ``solve`` often leaves a family of lambda values when the equation
+        # system is redundant.  A free coefficient is not an obstacle to a
+        # certificate: set its remaining parameters to zero and retain the
+        # resulting exact linear combination.  The old code discarded the
+        # entire witness in that common case, which turned valid Angle/Ratio
+        # Chasing conclusions into opaque DDAR labels.
         if not solutions:
-            return tuple()
+            try:
+                raw_solutions = sp.linsolve(support_equations, lambda_symbols)
+                solutions = [
+                    dict(zip(lambda_symbols, tuple(solution)))
+                    for solution in raw_solutions
+                ]
+            except Exception:
+                return tuple()
         for sol in solutions:
+            free_params = set()
+            for value in sol.values():
+                free_params.update(getattr(value, "free_symbols", set()))
+            # Parameters introduced by SymPy's underdetermined solve can be
+            # set to zero without changing the validity of the system.
+            normalized = {
+                symbol: sp.simplify(value.subs({param: 0 for param in free_params}))
+                for symbol, value in sol.items()
+            }
             support: list[EquationRecord] = []
             for idx, symbol in enumerate(lambda_symbols):
-                coeff = sp.simplify(sol.get(symbol, 0))
+                coeff = sp.simplify(normalized.get(symbol, 0))
                 if coeff == 0:
                     continue
                 if coeff.free_symbols:

@@ -38,6 +38,10 @@ class AngleClosureContext:
     relevant_names: set[str]
     config: dict[str, Any]
     debug_enabled: bool = False
+    # Candidate probes use a shallow proof-graph workspace.  Keep structural
+    # fact materialization off for those probes so it cannot leak into the
+    # frozen source graph; ordinary solver calls retain the existing behavior.
+    allow_graph_writes: bool = True
 
 
 @dataclass
@@ -1234,9 +1238,13 @@ class AngleEquationExtractor:
                 self._shape_add_eq(a, d, c, b, c, d, deps, "angle_closure::shape_isosceles_trapezoid_base")
 
     def extract(self) -> dict[str, Any]:
-        self.shared_vertex_perp_alias_inserted = materialize_shared_vertex_perp_aliases(
-            self.dep_graph,
-            require_visible_legs=True,
+        self.shared_vertex_perp_alias_inserted = (
+            materialize_shared_vertex_perp_aliases(
+                self.dep_graph,
+                require_visible_legs=True,
+            )
+            if self.ctx.allow_graph_writes
+            else 0
         )
         self._ensure_goal_triangle_sums()
         self._sync_existing_angle_statements()

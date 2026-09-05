@@ -158,6 +158,7 @@ class GeometricSolverBuilder:
         self.visible_segments: list[tuple[str, str]] = []
         self.visual_point_coords: dict[str, tuple[float, float]] = {}
         self.allow_metric_candidate_acceleration = False
+        self.trusted_coordinate_topology = False
 
     @property
     def defs(self) -> dict[str, DefinitionJGEX]:
@@ -225,6 +226,7 @@ class GeometricSolverBuilder:
                 allow_metric_candidate_acceleration=(
                     self.allow_metric_candidate_acceleration
                 ),
+                trusted_coordinate_topology=self.trusted_coordinate_topology,
             )
             _runner_phase_event(
                 "api_proof_state_build_end",
@@ -294,6 +296,12 @@ class GeometricSolverBuilder:
         """Allow trusted metric validation for construction-only builds."""
 
         self.allow_metric_candidate_acceleration = enabled
+        return self
+
+    def with_trusted_coordinate_topology(self, *, enabled: bool = True) -> Self:
+        """Allow audited input coordinates for topology predicates only."""
+
+        self.trusted_coordinate_topology = enabled
         return self
 
     def del_goals(self) -> Self:

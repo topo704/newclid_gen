@@ -113,6 +113,12 @@ class DependencyGraph:
         self.symbolic_fallback_mode: bool = False
         self.symbolic_fallback_topology_tolerance: float = 1e-2
         self.symbolic_fallback_prior_report: dict[str, object] = {}
+        # Coordinate topology has intentionally narrower authority than
+        # generic numerical candidate caches: only original DSL points and
+        # diagram-order predicates may use it as a proof leaf.
+        self.trusted_coordinate_topology_enabled: bool = False
+        self.trusted_coordinate_topology_point_names: set[str] = set()
+        self.trusted_coordinate_topology_statements: set[str] = set()
         self.lazy_topology_checked_count: int = 0
         self.lazy_topology_accepted_count: int = 0
         self.lazy_topology_rejected_count: int = 0

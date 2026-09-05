@@ -173,8 +173,23 @@ def _special_angle_from_values(values: Mapping[str, Any]) -> Any | None:
             if _same_expr(cos_value, expected):
                 return angle_value
 
-    sin_value = values.get("sin")
     tan_value = values.get("tan")
+    # Teaching angles are ordinary (non-reflex) triangle/line angles in
+    # ``[0, pi]``.  A positive special tangent therefore identifies the unique
+    # acute branch; the other tangent-periodic solution lies outside this
+    # interval.  Requiring an independently materialised sine used to prevent
+    # the direct AD/AB tangent route for geoqa_6695 from ever being lifted.
+    if tan_value is not None:
+        tan_to_angle = (
+            (sp.sqrt(3) / 3, sp.Rational(1, 6)),
+            (sp.Integer(1), sp.Rational(1, 4)),
+            (sp.sqrt(3), sp.Rational(1, 3)),
+        )
+        for expected, angle_value in tan_to_angle:
+            if _same_expr(tan_value, expected):
+                return angle_value
+
+    sin_value = values.get("sin")
     if sin_value is not None and tan_value is not None:
         sin_tan_to_angle = (
             (sp.Rational(1, 2), sp.sqrt(3) / 3, sp.Rational(1, 6)),
@@ -503,15 +518,81 @@ def _canonicalize_candidate(
     trig_replacements: Mapping[str, str],
     lifted_angle_values: Mapping[str, Any],
 ) -> ComputeCandidate:
+    # Candidate producers do not all receive the same event view.  In
+    # particular, closure candidates can be canonicalised after their target
+    # event has already been compacted to an evidence reference.  Recover a
+    # special-angle lift from the target event while the full event payload is
+    # still available, so every producer has the same trig -> angle behaviour.
+    # Rebinding these mappings locally keeps the caller-owned dictionaries
+    # immutable.
+    trig_replacements = dict(trig_replacements)
+    lifted_angle_values = dict(lifted_angle_values)
     original_a = candidate.a_goal.display
+    if original_a not in trig_replacements:
+        trig_parts = _goal_trig_parts(original_a)
+        target_event = candidate.discovery_debug.get("target_event")
+        target_constant = (
+            target_event.get("constant")
+            if isinstance(target_event, Mapping)
+            else None
+        )
+        if trig_parts is not None and isinstance(target_constant, Mapping):
+            kind = trig_parts[0]
+            raw_value = target_constant.get("value")
+            value = raw_value
+            if sp is not None and isinstance(raw_value, str):
+                try:
+                    value = sp.sympify(raw_value)
+                except Exception:
+                    value = raw_value
+            angle_value = _special_angle_from_values({kind: value})
+            if angle_value is not None:
+                _kind, a, b, c = trig_parts
+                lifted_goal = _angle_goal_text(a, b, c)
+                trig_replacements[original_a] = lifted_goal
+                lifted_angle_values[lifted_goal] = angle_value
     original_b = tuple(goal.display for goal in candidate.b_goals)
     a_goal = trig_replacements.get(original_a, original_a)
+    is_target_representation_lift = bool(
+        a_goal != original_a
+        and a_goal in lifted_angle_values
+        and original_a.split()[:1]
+        and original_a.split()[0] in {"sin_compute", "cos_compute", "tan_compute"}
+        and a_goal.startswith("angle3_compute ")
+    )
+    # When A is lifted from a trig value to its special angle, its original
+    # trig-valued prerequisites remain genuine teaching inputs.  Canonicalising
+    # those B goals to angles as well turns a valid trig->angle route into an
+    # apparently same-domain route, after which ``_has_cross_domain_b`` drops
+    # it.  Preserve the pre-lift B boundary; the explicit bridge appended below
+    # is responsible only for converting the public A value.
     b_goals = _dedupe_goal_texts(
-        trig_replacements.get(goal.display, goal.display) for goal in candidate.b_goals
+        (
+            goal.display
+            if is_target_representation_lift
+            else trig_replacements.get(goal.display, goal.display)
+        )
+        for goal in candidate.b_goals
     )
-    action_log = _dedupe_goal_texts(
-        trig_replacements.get(goal, goal) for goal in candidate.action_log
-    )
+    canonical_actions: list[str] = []
+    for goal in candidate.action_log:
+        mapped_goal = (
+            goal
+            if is_target_representation_lift and goal != original_a
+            else trig_replacements.get(goal, goal)
+        )
+        if is_target_representation_lift and goal == original_a:
+            # Computing the special trig value and converting that value to
+            # an angle are two distinct teaching actions.  Keep both in the
+            # replay trace; replacing the former with the latter used to
+            # erase the theorem application that actually computed COS/SIN/TAN.
+            canonical_actions.extend((goal, mapped_goal))
+        else:
+            canonical_actions.append(mapped_goal)
+    # The ordinary deduper intentionally collapses all representations of one
+    # angle.  A lifted trace is the one place where both representations are
+    # semantically required, so use exact-text deduplication here.
+    action_log = tuple(dict.fromkeys(canonical_actions))
     if a_goal == original_a and b_goals == original_b and action_log == candidate.action_log:
         return candidate
 
@@ -538,19 +619,177 @@ def _canonicalize_candidate(
     if isinstance(state_tree_plan, Mapping):
         plan = dict(state_tree_plan)
         normalized_steps: list[dict[str, Any]] = []
+        teaching_steps: list[dict[str, Any]] = []
         for raw_step in plan.get("steps", ()):
             if not isinstance(raw_step, Mapping):
                 continue
             step = dict(raw_step)
             raw_a = str(step.get("a_goal") or "")
-            step["a_goal"] = trig_replacements.get(raw_a, raw_a)
+            mapped_a = trig_replacements.get(raw_a, raw_a)
+            step["a_goal"] = mapped_a
+            if (
+                raw_a != mapped_a
+                and raw_a.split()[:1]
+                and raw_a.split()[0] in {"sin_compute", "cos_compute", "tan_compute"}
+                and mapped_a.startswith("angle3_compute ")
+            ):
+                trig_tokens = ComputeGoalSpec.from_text(raw_a).tokens
+                angle_tokens = ComputeGoalSpec.from_text(mapped_a).tokens
+                trig_kind = trig_tokens[0].split("_", 1)[0]
+                trig_symbol = f"{trig_kind.upper()}__{'__'.join(trig_tokens[1:4])}"
+                angle_symbol = f"ANG3__{'__'.join(angle_tokens[1:4])}"
+                bridge_formula = {
+                    "formula_id": f"trig_to_angle3:{trig_kind}",
+                    "formula_name": "trig_to_angle3",
+                    "formula_domain": "angle3",
+                    "allowed_output_domains": ["angle3"],
+                    "equation": (
+                        f"Eq({angle_symbol}, "
+                        f"{trig_kind}_inverse({trig_symbol})/pi)"
+                    ),
+                    "symbols": [trig_symbol, angle_symbol],
+                    "semantic_required_symbols": [trig_symbol],
+                    "input_symbols": [trig_symbol],
+                    "solve_for": angle_symbol,
+                    "source_statements": [],
+                    "structural_dependencies": ["runtime_trig_bridge"],
+                    "metadata": {
+                        "bridge": "trig_to_angle3",
+                        "trig_kind": trig_kind,
+                        "input_trig_goal": raw_a,
+                        "output_angle_goal": mapped_a,
+                    },
+                }
+                step["a_symbol"] = angle_symbol
+                step["a_domain"] = "angle3"
+                step["new_input_symbols"] = [trig_symbol]
+                step["pre_lift_a_goal"] = raw_a
+                step["representation_lift"] = {
+                    "kind": "trig_to_angle3",
+                    "input_trig_goal": raw_a,
+                    "output_angle_goal": mapped_a,
+                    "input_trig_symbol": trig_symbol,
+                    "output_angle_symbol": angle_symbol,
+                }
+                step["core_formula"] = bridge_formula
+                raw_event = step.get("a_event")
+                if isinstance(raw_event, Mapping):
+                    mapped_event = dict(raw_event)
+                    mapped_constant = mapped_event.get("constant")
+                    if isinstance(mapped_constant, Mapping):
+                        mapped_constant = dict(mapped_constant)
+                        mapped_constant.update(
+                            {
+                                "compute_goal": mapped_a,
+                                "domain": "angle3",
+                                "symbol": angle_symbol,
+                                "value": str(lifted_angle_values.get(mapped_a, "")),
+                            }
+                        )
+                        mapped_event["constant"] = mapped_constant
+                    mapped_event["witness_formula_id"] = bridge_formula["formula_id"]
+                    mapped_event["effective_input_symbols"] = [trig_symbol]
+                    mapped_event["materialization_input_symbols"] = [trig_symbol]
+                    mapped_event["presentation_evidence"] = [bridge_formula]
+                    step["a_event"] = mapped_event
             raw_b = step.get("b_goals", ())
             if isinstance(raw_b, list):
                 step["b_goals"] = list(
                     _dedupe_goal_texts(
-                        trig_replacements.get(str(goal), str(goal)) for goal in raw_b
+                        (
+                            str(goal)
+                            if raw_a != mapped_a
+                            else trig_replacements.get(str(goal), str(goal))
+                        )
+                        for goal in raw_b
                     )
                 )
+            if (
+                raw_a != mapped_a
+                and raw_a.split()[:1]
+                and raw_a.split()[0] in {"sin_compute", "cos_compute", "tan_compute"}
+                and mapped_a.startswith("angle3_compute ")
+            ):
+                trig_tokens = ComputeGoalSpec.from_text(raw_a).tokens
+                angle_tokens = ComputeGoalSpec.from_text(mapped_a).tokens
+                trig_kind = trig_tokens[0].split("_", 1)[0]
+                trig_symbol = f"{trig_kind.upper()}__{'__'.join(trig_tokens[1:4])}"
+                angle_symbol = f"ANG3__{'__'.join(angle_tokens[1:4])}"
+                representation_lift = {
+                    "kind": "trig_to_angle3",
+                    "input_trig_goal": raw_a,
+                    "output_angle_goal": mapped_a,
+                    "input_trig_symbol": trig_symbol,
+                    "output_angle_symbol": angle_symbol,
+                }
+                step["pre_lift_a_goal"] = raw_a
+                step["representation_lift"] = representation_lift
+
+                # ``steps`` remains the execution-facing canonical plan.  Its
+                # teaching counterpart preserves the original theorem output
+                # and then adds a deterministic representation bridge.
+                trig_step = dict(raw_step)
+                trig_step["a_goal"] = raw_a
+                trig_step["teaching_role"] = "pre_lift_trig_computation"
+                # Structural/closure event steps often carry their theorem
+                # only inside ``a_event.presentation_evidence``.  Promote the
+                # first theorem edge (the one that actually outputs the trig
+                # symbol) to ``core_formula`` so the export-time teaching DAG
+                # can bind the pre-lift node instead of treating it as an
+                # unexplained leaf.
+                if not isinstance(trig_step.get("core_formula"), Mapping):
+                    event = trig_step.get("a_event")
+                    evidence = (
+                        event.get("presentation_evidence")
+                        if isinstance(event, Mapping)
+                        else ()
+                    )
+                    for formula in evidence or ():
+                        if not isinstance(formula, Mapping):
+                            continue
+                        if str(formula.get("formula_name") or "") in {
+                            "angle_to_trig",
+                            "trig_to_angle3",
+                        }:
+                            continue
+                        trig_step["core_formula"] = dict(formula)
+                        break
+                teaching_steps.append(trig_step)
+                teaching_steps.append(
+                    {
+                        "a_goal": mapped_a,
+                        "a_symbol": angle_symbol,
+                        "a_domain": "angle3",
+                        "b_goals": [raw_a],
+                        "new_input_symbols": [trig_symbol],
+                        "teaching_role": "representation_lift_bridge",
+                        "representation_lift": representation_lift,
+                        "core_formula": {
+                            "formula_id": f"trig_to_angle3:{trig_kind}",
+                            "formula_name": "trig_to_angle3",
+                            "formula_domain": "angle3",
+                            "equation": (
+                                f"Eq({angle_symbol}, "
+                                f"{trig_kind}_inverse({trig_symbol})/pi)"
+                            ),
+                            "symbols": [trig_symbol, angle_symbol],
+                            "semantic_required_symbols": [trig_symbol],
+                            "input_symbols": [trig_symbol],
+                            "solve_for": angle_symbol,
+                            "source_statements": [],
+                            "structural_dependencies": ["runtime_trig_bridge"],
+                            "metadata": {
+                                "bridge": "trig_to_angle3",
+                                "trig_kind": trig_kind,
+                                "input_trig_goal": raw_a,
+                                "output_angle_goal": mapped_a,
+                                "semantic_origin": "candidate_representation_lift",
+                            },
+                        },
+                    }
+                )
+            else:
+                teaching_steps.append(dict(step))
             normalized_steps.append(step)
         display_parts: list[str] = []
         for step in normalized_steps:
@@ -560,8 +799,18 @@ def _canonicalize_candidate(
             if step.get("a_goal"):
                 display_parts.append(str(step["a_goal"]))
         plan["steps"] = normalized_steps
+        plan["teaching_steps"] = teaching_steps
         plan["display"] = " -> ".join(display_parts)
+        plan["teaching_display"] = " -> ".join(
+            str(step.get("a_goal") or "") for step in teaching_steps if step.get("a_goal")
+        )
         plan["replay_actions"] = list(action_log)
+        # The final dataset chain is replay-facing and must include both sides
+        # of a representation lift.  Structural candidates previously kept
+        # the pre-canonical ``expanded_replay_actions`` here, which silently
+        # dropped the tan/cos computation from the exported teaching chain.
+        plan["expanded_replay_actions"] = list(action_log)
+        plan["expanded_display"] = " -> ".join(action_log)
         debug["state_tree_plan"] = plan
     debug["canonicalization"] = {
         "original_candidate_id": candidate.candidate_id,
@@ -575,6 +824,15 @@ def _canonicalize_candidate(
             for key, value in sorted(trig_replacements.items())
             if key == original_a or key in original_b
         },
+        "representation_lift": (
+            {
+                "kind": "trig_to_angle3",
+                "input_trig_goal": original_a,
+                "output_angle_goal": a_goal,
+            }
+            if is_target_representation_lift
+            else None
+        ),
     }
     return ComputeCandidate.create(
         construction_dsl=candidate.construction_dsl,
@@ -590,6 +848,7 @@ def _canonicalize_candidate(
         discovery_debug=debug,
         parent_id=candidate.parent_id,
         action_log=action_log,
+        proof_signature=candidate.proof_signature,
         state_fingerprint_before=candidate.state_fingerprint_before,
         state_fingerprint_after=candidate.state_fingerprint_after,
     )
@@ -682,6 +941,7 @@ def _formula_family_rank(candidate: ComputeCandidate) -> int:
         return {
             "area_const": 0,
             "area_affine": 0,
+            "midpoint_area_halving": 0,
             "sconst": 0,
             "triangle_area_sine": 1,
             "parallelogram_area_sine": 1,
@@ -697,6 +957,7 @@ def _formula_family_rank(candidate: ComputeCandidate) -> int:
     if target_domain in {"length", "perimeter", "radius", "arc"}:
         return {
             "length_affine": 0,
+            "midp_length_halving": 0,
             "right_triangle_pythagorean": 1,
             "right_triangle_pythagorean_from_angle": 1,
             "pythagorean": 1,

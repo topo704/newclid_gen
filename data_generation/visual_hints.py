@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import json
 import math
-from itertools import combinations
 from dataclasses import asdict, dataclass
+from itertools import combinations
 from pathlib import Path
-from typing import Any, Collection, NamedTuple
+from typing import Any, Collection, Mapping, NamedTuple
+
+from newclid.dependencies.visible_segment_bridge import (
+    EXPLICIT_VISIBLE_SEGMENT_PREDICATES,
+    PRECOMPILE_VISIBLE_SEGMENT_PREDICATES,
+    visible_segments_for_predicate,
+)
 
 
 class VisualHints(NamedTuple):
@@ -15,27 +21,105 @@ class VisualHints(NamedTuple):
     point_coords: dict[str, tuple[float, float]]
 
 
-def dsl_implied_visible_segments(problem: Any) -> list[tuple[str, str]]:
-    """Return visible edges implied by explicit line-related DSL premises."""
+def _polygon_edges(points: Collection[str]) -> tuple[tuple[str, str], ...]:
+    values = tuple(points)
+    if len(values) < 3:
+        return ()
+    return tuple(
+        (values[index], values[(index + 1) % len(values)])
+        for index in range(len(values))
+    )
+
+
+def _triangle_edges(points: Collection[str]) -> tuple[tuple[str, str], ...]:
+    values = tuple(points)
+    return _polygon_edges(values) if len(values) == 3 else ()
+
+
+def _dsl_constant_visible_segments(
+    predicate: str,
+    points: tuple[str, ...],
+) -> tuple[tuple[str, str], ...]:
+    """Return visual edges named by an explicit metric-constant premise."""
+
+    name = predicate.casefold()
+    if name in {"lconst", "l2const"} and len(points) >= 2:
+        return ((points[0], points[1]),)
+    if name in {"rconst", "r2const", "aconst"} and len(points) >= 4:
+        return ((points[0], points[1]), (points[2], points[3]))
+    if name in {"angle3_const", "sinconst", "cosconst", "tanconst"} and len(points) >= 3:
+        return ((points[0], points[1]), (points[1], points[2]))
+    if name == "pconst" and len(points) >= 5:
+        return _polygon_edges(points[1:-1])
+    if name == "sconst" and len(points) >= 4:
+        shape = points[0].casefold()
+        boundary = points[1:-1]
+        if shape == "circle":
+            return ((boundary[0], boundary[1]),) if len(boundary) >= 2 else ()
+        if shape == "sector" and len(boundary) >= 3:
+            return ((boundary[1], boundary[0]), (boundary[1], boundary[2]))
+        return _polygon_edges(boundary)
+    if name == "trconst" and len(points) >= 7:
+        return _triangle_edges(points[:3]) + _triangle_edges(points[3:6])
+    if name in {"arc_measure_const", "arc_length_const"} and len(points) >= 4:
+        center = points[0]
+        return tuple((center, point) for point in points[1:-1])
+    return ()
+
+
+def _dsl_implied_segments(
+    problem: Any,
+    *,
+    render: bool,
+) -> list[tuple[str, str]]:
+    """Collect explicit DSL edges for either precompilation or rendering."""
 
     segments: list[tuple[str, str]] = []
-    for raw_tokens in getattr(problem, "assumptions", ()):
+    statement_sources = list(getattr(problem, "assumptions", ()))
+    # A construction sentence is an explicit geometric fact just like an
+    # ``assume`` sentence.  In particular, ``c = midpoint c m n`` is stored
+    # by the parser under ``constructions`` and must contribute CM, CN, and
+    # MN to the rendered skeleton.  Looking only at assumptions silently
+    # drops NC even though DDAR and the reasoning layer both know the
+    # midpoint relation.
+    for construction in getattr(problem, "constructions", ()):
+        statement_sources.extend(getattr(construction, "sentences", ()) or ())
+    for raw_tokens in statement_sources:
         tokens = tuple(str(token) for token in raw_tokens)
         if not tokens:
             continue
         predicate = tokens[0].casefold()
         points = tuple(_clean_point_name(token) for token in tokens[1:])
-        if predicate == "coll" and len(points) >= 3:
+        if predicate not in PRECOMPILE_VISIBLE_SEGMENT_PREDICATES and not render:
+            continue
+        candidates: Collection[tuple[str, str]]
+        if render and predicate in EXPLICIT_VISIBLE_SEGMENT_PREDICATES:
+            candidates = visible_segments_for_predicate(predicate, points)
+        elif predicate == "coll" and len(points) >= 3:
             candidates = combinations(points, 2)
         elif predicate in {"midp", "midpoint"} and len(points) >= 3:
             midpoint, left, right = points[:3]
             candidates = ((midpoint, left), (midpoint, right), (left, right))
+        elif render:
+            candidates = _dsl_constant_visible_segments(predicate, points)
         else:
             continue
         for first, second in candidates:
             if first and second and first != second:
                 segments.append((first, second))
     return segments
+
+
+def dsl_implied_visible_segments(problem: Any) -> list[tuple[str, str]]:
+    """Return the conservative edge set safe to use before metric precompilation."""
+
+    return _dsl_implied_segments(problem, render=False)
+
+
+def dsl_implied_render_segments(problem: Any) -> list[tuple[str, str]]:
+    """Return all edges implied by explicit DSL predicates and constants."""
+
+    return _dsl_implied_segments(problem, render=True)
 
 
 def merge_visible_segments(
@@ -68,6 +152,26 @@ def augment_visual_hints_from_problem(
         segments=merge_visible_segments(
             hints.segments,
             dsl_implied_visible_segments(problem),
+        ),
+        point_coords=dict(hints.point_coords),
+    )
+
+
+def augment_render_visual_hints_from_problem(
+    hints: VisualHints,
+    problem: Any,
+) -> VisualHints:
+    """Add the complete explicit DSL skeleton used by the renderer.
+
+    This is intentionally separate from :func:`augment_visual_hints_from_problem`:
+    the full explicit edge set is suitable for drawing, but feeding every such
+    edge into metric precompilation can change coordinate optimization.
+    """
+
+    return VisualHints(
+        segments=merge_visible_segments(
+            hints.segments,
+            dsl_implied_render_segments(problem),
         ),
         point_coords=dict(hints.point_coords),
     )
@@ -154,13 +258,124 @@ def _point_coord_from_instance(instance: Any) -> tuple[str, tuple[float, float]]
     return None
 
 
-def load_visual_hints(path: Path | None) -> VisualHints:
+def _visual_correction_payload(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    nested = payload.get("yolo_audit_correction")
+    if isinstance(nested, Mapping):
+        correction = nested.get("correction")
+        if isinstance(correction, Mapping):
+            return correction
+        return nested
+    correction = payload.get("correction")
+    return correction if isinstance(correction, Mapping) else None
+
+
+def _correction_pairs(value: Any) -> list[tuple[str, str]]:
+    if isinstance(value, Mapping):
+        return [(str(source), str(target)) for source, target in value.items()]
+    if not isinstance(value, list):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        source = item.get("from") or item.get("source") or item.get("old")
+        target = item.get("to") or item.get("target") or item.get("new")
+        if source is not None and target is not None:
+            pairs.append((str(source), str(target)))
+    return pairs
+
+
+def _correction_coordinates(value: Any) -> list[tuple[str, tuple[float, float]]]:
+    if isinstance(value, Mapping):
+        items = value.items()
+    elif isinstance(value, list):
+        items = (
+            (
+                item.get("name") or item.get("label") or item.get("point"),
+                item,
+            )
+            for item in value
+            if isinstance(item, Mapping)
+        )
+    else:
+        return []
+    coordinates: list[tuple[str, tuple[float, float]]] = []
+    for name, value_like in items:
+        if name is None:
+            continue
+        xy = _xy_from_instance(value_like)
+        if xy is not None:
+            coordinates.append((_clean_point_name(name), xy))
+    return coordinates
+
+
+def apply_visual_hint_corrections(
+    hints: VisualHints,
+    payload: Mapping[str, Any],
+) -> VisualHints:
+    """Apply trusted correction metadata embedded in a visual-hints payload."""
+
+    correction = _visual_correction_payload(payload)
+    if correction is None:
+        return hints
+
+    rename_map: dict[str, str] = {}
+    for source, target in _correction_pairs(correction.get("point_renames")):
+        source_name = _clean_point_name(source)
+        target_name = _clean_point_name(target)
+        if source_name and target_name:
+            rename_map[source_name] = target_name
+            rename_map[source_name.casefold()] = target_name
+
+    def rename(name: Any) -> str:
+        clean_name = _clean_point_name(name)
+        return rename_map.get(clean_name, rename_map.get(clean_name.casefold(), clean_name))
+
+    renamed_coords = {
+        rename(name): coords for name, coords in hints.point_coords.items()
+    }
+    for name, xy in _correction_coordinates(
+        correction.get("point_coordinate_overrides")
+    ):
+        renamed_coords[rename(name)] = xy
+
+    def segment_key(segment: tuple[str, str]) -> tuple[str, str]:
+        return tuple(sorted(segment, key=lambda name: (name.casefold(), name)))
+
+    corrected_segments = [
+        (rename(first), rename(second)) for first, second in hints.segments
+    ]
+    remove_keys = {
+        segment_key((rename(first), rename(second)))
+        for item in (correction.get("remove_visible_segments") or ())
+        if (segment := _segment_from_instance(item)) is not None
+        for first, second in (segment,)
+    }
+    corrected_segments = [
+        segment for segment in corrected_segments if segment_key(segment) not in remove_keys
+    ]
+    additions = []
+    for item in (correction.get("add_visible_segments") or ()):
+        segment = _segment_from_instance(item)
+        if segment is not None:
+            additions.append((rename(segment[0]), rename(segment[1])))
+    return VisualHints(
+        segments=merge_visible_segments(corrected_segments, additions),
+        point_coords=renamed_coords,
+    )
+
+
+def load_visual_hints(
+    path: Path | None,
+    *,
+    apply_corrections: bool = False,
+) -> VisualHints:
     """Load only the canonical root-level visual-hints fields.
 
     The input JSON may contain audit candidates, raw detector output, and
-    correction metadata.  Those fields are intentionally ignored: rendering
-    and solver wiring must use only the root-level ``point_coords`` and
-    ``line_instances`` fields.
+    correction metadata.  Corrections are ignored by default for compatibility;
+    callers that own the rendering boundary can opt in with
+    ``apply_corrections=True``.
     """
 
     if path is None:
@@ -202,7 +417,10 @@ def load_visual_hints(path: Path | None) -> VisualHints:
             continue
         seen.add(key)
         segments.append(segment)
-    return VisualHints(segments=segments, point_coords=point_coords)
+    hints = VisualHints(segments=segments, point_coords=point_coords)
+    if apply_corrections:
+        return apply_visual_hint_corrections(hints, payload)
+    return hints
 
 
 def canonicalize_visual_hints(
